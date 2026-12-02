@@ -16,7 +16,7 @@ use std.sync.{AtomicInt, atomicNew, atomicAdd}
 use compress.{Bytes as CompBytes, MkBytes as CompMkBytes, bytesFromString, gzipCompressLevel}
 use crypto.{hmacSha256Hex, constantTimeEq, base64UrlEncodeNoPad, base64UrlDecode}
 use web.core.{
-    Method, Get, Head, Options, Headers, Request, Response, ResponseBody,
+    Method, Get, Head, Options, Headers, RequestParts, Request, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes,
     ApiError, Unauthorized,
     Layer, IntoResponse, intoResponse,
@@ -378,9 +378,55 @@ def finishGzipResponse(req: Request, respVary: Response, gzArr: ImmArray Int): R
     }
 }
 
+def maybeApplyNotModified(reqMethod: Method, origHdrs: Headers, resp: Response): Response =
+    if ((resp.status == 200 || resp.status == 206) && (reqMethod == Get || reqMethod == Head)) {
+        match headersGet(resp.headers, "etag") {
+            Some(et) ->
+                if (gzipIfNoneMatchMatches(origHdrs, et)) {
+                    Response {
+                        status: 304,
+                        headers: headersRemove(headersRemove(resp.headers, "content-length"), "content-range"),
+                        body: BodyEmpty,
+                    }
+                } else resp,
+            None -> resp,
+        }
+    } else {
+        resp
+    }
+
+def requestWithoutIfNoneMatch(req: Request): Request = {
+    let p = req.parts;
+    Request {
+        parts: RequestParts {
+            method: p.method,
+            path: p.path,
+            rawQuery: p.rawQuery,
+            headers: headersRemove(p.headers, "if-none-match"),
+            pathParams: p.pathParams,
+            extensions: p.extensions,
+            httpVersionMinor: p.httpVersionMinor,
+        },
+        body: req.body,
+        bodyBytes: req.bodyBytes,
+    }
+}
+
 pub instance Layer GzipLayer s {
     def applyLayer(cfg: GzipLayer, next) = (req: Request, st) -> {
-        let resp: Response = next(req, st);
+        let clientAccepts = match headersGet(req.parts.headers, "accept-encoding") {
+            Some(ae) -> acceptsGzip(ae),
+            None -> false,
+        };
+        // RFC 9110 §13.1.2 / §8.8.3.3: when client accepts gzip on GET/HEAD and sends If-None-Match,
+        // defer If-None-Match evaluation until after content-coding selection so an uncompressed ETag
+        // does not falsely 304 a gzip representation and `If-None-Match: *` 304 retains Vary: Accept-Encoding.
+        let deferInm =
+            clientAccepts
+            && (req.parts.method == Get || req.parts.method == Head)
+            && headersHas(req.parts.headers, "if-none-match");
+        let nextReq = if (deferInm) requestWithoutIfNoneMatch(req) else req;
+        let resp: Response = next(nextReq, st);
         // Never compress already-encoded, bodyless, or partial 206/Content-Range responses (RFC 9110 §8.8.3.3).
         if (
             headersHas(resp.headers, "content-encoding")
@@ -388,20 +434,17 @@ pub instance Layer GzipLayer s {
             || resp.status == 206
             || headersHas(resp.headers, "content-range")
         ) {
-            resp
+            if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, resp) else resp
         } else {
-            let clientAccepts = match headersGet(req.parts.headers, "accept-encoding") {
-                Some(ae) -> acceptsGzip(ae),
-                None -> false,
-            };
             match resp.body {
                 BodyText(s) -> {
                     let respVary = appendVary(resp, "Accept-Encoding");
                     if (!clientAccepts || strLen(s) < cfg.minBytes) {
-                        respVary
+                        if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary
                     } else {
                         match gzipCompressLevel(bytesFromString(s), cfg.level) {
-                            Err(_) -> respVary,
+                            Err(_) ->
+                                if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary,
                             Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
                         }
                     }
@@ -409,15 +452,17 @@ pub instance Layer GzipLayer s {
                 BodyBytes(bs) -> {
                     let respVary = appendVary(resp, "Accept-Encoding");
                     if (!clientAccepts || immArrayLen(bs) < cfg.minBytes) {
-                        respVary
+                        if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary
                     } else {
                         match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
-                            Err(_) -> respVary,
+                            Err(_) ->
+                                if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary,
                             Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
                         }
                     }
                 },
-                _ -> resp,
+                _ ->
+                    if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, resp) else resp,
             }
         }
     }

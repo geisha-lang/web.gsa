@@ -13,7 +13,7 @@
 
 use std.buf.{bufNew, bufPushByte, bufToString}
 use std.str.{intToStr, strContains}
-use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicStore}
+use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicStore, chanTryRecv}
 use std.task.{spawn}
 use sys.fs.{mkdirAll, writeFile, removeDirAll, removeFile}
 use sys.net.{TcpStream, tcpConnect, tcpWrite, tcpWritePtr, tcpReadPtr, tcpSetReadTimeout, tcpClose}
@@ -1125,7 +1125,57 @@ def testFullServer(): Void = {
         "GET /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + gzBigEtag + "\r\nConnection: close\r\n\r\n",
     ));
     assertTrue("gz_static_inm_304", strContains(gzInm304, "HTTP/1.1 304 Not Modified"));
+    assertTrue("gz_static_inm_304_vary", strContains(gzInm304, "vary: Accept-Encoding"));
     assertEq("gz_static_inm_304_empty", strSlice(gzInm304, findHeaderEnd(gzInm304), strLen(gzInm304)), "");
+
+    // Astra v4 P2-1: Deferred If-None-Match in GzipLayer
+    // (1) Uncompressed ETag + Accept-Encoding: gzip (GET & HEAD) MUST return 200 gzipped (NOT 304)
+    let rawGetBig = immToStr(sendRawOnce(
+        port,
+        "GET /static/big.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("raw_static_get_200", strContains(rawGetBig, "HTTP/1.1 200 OK"));
+    let rawBigEtag = extractHeaderLineValue(rawGetBig, "etag: ");
+    assertTrue("raw_static_etag_differs_from_gz", rawBigEtag != gzBigEtag);
+
+    let gzInmRawGet = immToStr(sendRawOnce(
+        port,
+        "GET /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + rawBigEtag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_inm_raw_get_200", strContains(gzInmRawGet, "HTTP/1.1 200 OK"));
+    assertTrue("gz_static_inm_raw_get_ce", strContains(gzInmRawGet, "content-encoding: gzip"));
+    assertTrue("gz_static_inm_raw_get_vary", strContains(gzInmRawGet, "vary: Accept-Encoding"));
+    assertEq("gz_static_inm_raw_get_etag", extractHeaderLineValue(gzInmRawGet, "etag: "), gzBigEtag);
+
+    let gzInmRawHead = immToStr(sendRawOnce(
+        port,
+        "HEAD /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + rawBigEtag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_inm_raw_head_200", strContains(gzInmRawHead, "HTTP/1.1 200 OK"));
+    assertTrue("gz_static_inm_raw_head_ce", strContains(gzInmRawHead, "content-encoding: gzip"));
+    assertTrue("gz_static_inm_raw_head_vary", strContains(gzInmRawHead, "vary: Accept-Encoding"));
+    assertEq("gz_static_inm_raw_head_etag", extractHeaderLineValue(gzInmRawHead, "etag: "), gzBigEtag);
+    assertEq("gz_static_inm_raw_head_cl", extractHeaderLineValue(gzInmRawHead, "content-length: "), gzBigCl);
+    assertEq("gz_static_inm_raw_head_empty", strSlice(gzInmRawHead, findHeaderEnd(gzInmRawHead), strLen(gzInmRawHead)), "");
+
+    // (2) If-None-Match: * with Accept-Encoding: gzip MUST return 304 WITH Vary: Accept-Encoding
+    //     for both compressed (>= minBytes) and uncompressed (< minBytes) static files
+    let gzInmStarBig = immToStr(sendRawOnce(
+        port,
+        "GET /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_inm_star_big_304", strContains(gzInmStarBig, "HTTP/1.1 304 Not Modified"));
+    assertTrue("gz_static_inm_star_big_vary", strContains(gzInmStarBig, "vary: Accept-Encoding"));
+    assertEq("gz_static_inm_star_big_etag", extractHeaderLineValue(gzInmStarBig, "etag: "), gzBigEtag);
+    assertEq("gz_static_inm_star_big_empty", strSlice(gzInmStarBig, findHeaderEnd(gzInmStarBig), strLen(gzInmStarBig)), "");
+
+    let gzInmStarSmall = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_inm_star_small_304", strContains(gzInmStarSmall, "HTTP/1.1 304 Not Modified"));
+    assertTrue("gz_static_inm_star_small_vary", strContains(gzInmStarSmall, "vary: Accept-Encoding"));
+    assertEq("gz_static_inm_star_small_empty", strSlice(gzInmStarSmall, findHeaderEnd(gzInmStarSmall), strLen(gzInmStarSmall)), "");
 
     // 24. Clean graceful shutdown + idempotent repeated stopServerGraceful
     let stClean = stopServerGraceful(srv);
@@ -1212,8 +1262,16 @@ def testMaxReqAndBoundedShutdown(): Void = {
     let shutRes2 = stopServerGraceful(srv);
     assertTrue("bounded_shutdown_idempotent", shutRes2 == shutRes);
     assertTrue("bounded_shutdown_idempotent_fast", monotonicMs() - tRepeat < 25i64);
-    // Allow background reaper to finish joining workers and acceptActor cleanly after handler wakes
-    sleepMs(300);
+    // Verify unified background reaper completes actorStop(acceptActor) after handler wakes
+    let reapWaitStart = monotonicMs();
+    let reaped = cell false;
+    while (!@reaped && monotonicMs() - reapWaitStart < 1000i64) {
+        match chanTryRecv(srv.reapDoneChan) {
+            Some(_) -> reaped <- true,
+            None -> sleepMs(5),
+        }
+    };
+    assertTrue("unified_reaper_stopped_accept_actor", @reaped);
     assertTrue("cancelled_handler_skipped_write", atomicLoad(clientSawDone) == 0)
 }
 

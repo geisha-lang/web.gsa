@@ -212,21 +212,31 @@ pub data RunningServer {
         activeConns: AtomicInt,
         activeReg: MVar (List ActiveConn),
         doneChan: Chan ShutdownStatus,
-        acceptActor: Actor Void,
+        reapDoneChan: Chan Bool,
     }
 }
 
 /// Return the bound TCP port of a `RunningServer` (useful when binding `port = 0`).
 pub def runningServerPort(srv: RunningServer): Int = srv.port
 
+def waitForReaperBriefly(reapDoneChan: Chan Bool, maxWaitMs: Int64): Void = {
+    let limit = monotonicMs() + maxWaitMs;
+    let done = cell false;
+    while (!@done && monotonicMs() < limit) {
+        match chanTryRecv(reapDoneChan) {
+            Some(_) -> done <- true,
+            None -> sleepMs(1),
+        }
+    }
+}
+
 /// Initiate graceful shutdown and wait up to `shutdownGraceMs` (single shared deadline)
 /// for active connections to drain. Safe & idempotent when called multiple times:
 /// subsequent calls return the cached final `ShutdownStatus` without racing on `doneChan`.
 ///
-/// When the grace deadline expires, proactively requests cancellation (`tcpShutdown(ShutdownBoth)`
-/// while holding `activeReg` for strict mutual exclusion with worker `tcpClose`) and returns
-/// `ShutdownTimedOut { remainingConns }` right on deadline while the accept Actor reaps remaining
-/// worker threads and then stops itself cleanly in the background.
+/// The background accept Actor is always stopped by a single dedicated reaper task once
+/// `runAcceptLoop` finishes draining workers (for both `ShutdownClean` and `ShutdownTimedOut`),
+/// eliminating all timing gaps between caller deadline expiry and accept-loop completion.
 pub def stopServerGraceful(srv: RunningServer): ShutdownStatus = {
     let _ = mvarTake(srv.shutdownLock);
     let cached = mvarTake(srv.shutdownCached);
@@ -253,17 +263,16 @@ pub def stopServerGraceful(srv: RunningServer): ShutdownStatus = {
             };
             let finalStatus = match @result {
                 Some(ShutdownClean) -> {
-                    actorStop(srv.acceptActor);
+                    waitForReaperBriefly(srv.reapDoneChan, intToI64(200));
                     ShutdownClean
                 },
                 Some(ShutdownTimedOut { remainingConns }) ->
-                    // Background reaper joins remaining workers and stops acceptActor cleanly.
                     ShutdownTimedOut { remainingConns: remainingConns },
                 None -> {
                     cancelAllActiveConns(srv.activeReg);
                     match chanTryRecv(srv.doneChan) {
                         Some(ShutdownClean) -> {
-                            actorStop(srv.acceptActor);
+                            waitForReaperBriefly(srv.reapDoneChan, intToI64(200));
                             ShutdownClean
                         },
                         Some(st) -> st,
@@ -2151,11 +2160,19 @@ pub def (Service svc Request Response, Send svc) => startServer(
     };
     let doneChan: Chan ShutdownStatus = chanNew(1);
     let reapChan: Chan Bool = chanNew(1);
+    let reapDoneChan: Chan Bool = chanNew(1);
     let shutdownLock: MVar Void = mvarNew(());
     let shutdownCached: MVar (Option ShutdownStatus) = mvarNew(None);
     let acceptActor: Actor Void = actorSpawn(() -> ());
+    // Single dedicated reaper owns actorStop(acceptActor) for ALL shutdown outcomes & timings.
+    let _ = spawn(() -> {
+        let _ = chanRecv(reapChan);
+        actorStop(acceptActor);
+        let _ = chanSend(reapDoneChan, true);
+        ()
+    });
     actorSend(acceptActor, _ -> {
-        let status = runAcceptLoop(
+        let _ = runAcceptLoop(
             listener,
             req -> call(svc, req),
             cfg,
@@ -2166,18 +2183,8 @@ pub def (Service svc Request Response, Send svc) => startServer(
             shutdownDeadlineMs,
             Some(doneChan),
         );
-        match status {
-            ShutdownTimedOut { remainingConns: _ } -> {
-                // Reap acceptActor on a separate 1-shot task once its mailbox callback finishes
-                let _ = spawn(() -> {
-                    let _ = chanRecv(reapChan);
-                    actorStop(acceptActor)
-                });
-                let _ = chanSend(reapChan, true);
-                ()
-            },
-            ShutdownClean -> (),
-        }
+        let _ = chanSend(reapChan, true);
+        ()
     });
     Ok(RunningServer {
         port: boundPort,
@@ -2189,7 +2196,7 @@ pub def (Service svc Request Response, Send svc) => startServer(
         activeConns: activeConns,
         activeReg: activeReg,
         doneChan: doneChan,
-        acceptActor: acceptActor,
+        reapDoneChan: reapDoneChan,
     })
 }
 
