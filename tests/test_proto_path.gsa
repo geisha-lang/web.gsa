@@ -1,0 +1,201 @@
+/// Unit tests for formally verified `web.path` and `web.proto` safety kernels.
+
+use std.str.{intToStr}
+use web.path.{
+    hexDigitVal, percentDecode, formDecode, splitPathSegments,
+    isSafePathSegment, isSafeRelPath, normalizeStaticRelPath, resolveStaticPath,
+}
+use web.proto.{
+    ProtoError, ParsedRequestLine, RawHeader, BodyFraming,
+    FramingEmpty, FramingContentLength, FramingChunked,
+    asciiLower, trimOws, isValidToken, isValidHeaderValue,
+    findHeaderEnd, findCrlf, parseRequestLine, parseHeaderLine,
+    parseContentLengthStrict, parseContentLengthHeaderValue,
+    validateTransferEncodingChunked, resolveBodyFraming,
+    parseChunkSizeLine, parseRequestHead,
+}
+
+def assertEq(label: String, got: String, want: String): Void =
+    if (got != want) panic("FAIL [" + label + "]: got '" + got + "', want '" + want + "'") else ()
+
+def assertEqInt(label: String, got: Int, want: Int): Void =
+    if (got != want) panic("FAIL [" + label + "]: got " + intToStr(got) + ", want " + intToStr(want)) else ()
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (!cond) panic("FAIL [" + label + "]: expected true") else ()
+
+def testPathKernels(): Void = {
+    assertEqInt("hex_0", hexDigitVal(48), 0);
+    assertEqInt("hex_F", hexDigitVal(70), 15);
+    assertEqInt("hex_a", hexDigitVal(97), 10);
+    assertEqInt("hex_bad", hexDigitVal(122), -1);
+
+    match percentDecode("hello%20world%2F42") {
+        Ok(s) -> assertEq("pct_ok", s, "hello world/42"),
+        Err(e) -> panic("pct_ok failed: " + e),
+    };
+    assertTrue("pct_incomplete", match percentDecode("abc%2") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("pct_bad_hex", match percentDecode("abc%ZZ") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("pct_nul_reject", match percentDecode("a%00b") { Err(_) -> true, Ok(_) -> false });
+
+    match formDecode("a+b%2B%20c") {
+        Ok(s) -> assertEq("form_ok", s, "a b+ c"),
+        Err(e) -> panic("form_ok failed: " + e),
+    };
+
+    let segs = splitPathSegments("///api//v1/users/42/");
+    match segs {
+        Cons(a, Cons(b, Cons(c, Cons(d, Nil)))) -> {
+            assertEq("seg0", a, "api");
+            assertEq("seg1", b, "v1");
+            assertEq("seg2", c, "users");
+            assertEq("seg3", d, "42")
+        },
+        _ -> panic("unexpected segments"),
+    };
+
+    assertTrue("safe_seg_ok", isSafePathSegment("app.min.js"));
+    assertTrue("safe_seg_dotdot", !isSafePathSegment(".."));
+    assertTrue("safe_seg_dot", !isSafePathSegment("."));
+    assertTrue("safe_seg_bs", !isSafePathSegment("a\\b"));
+    assertTrue("safe_rel_ok", isSafeRelPath("assets/css/main.css"));
+    assertTrue("safe_rel_dotdot", !isSafeRelPath("assets/../secret"));
+    assertTrue("safe_rel_lead_slash", !isSafeRelPath("/etc/passwd"));
+    assertTrue("safe_rel_double_slash", !isSafeRelPath("a//b"));
+
+    match normalizeStaticRelPath("//assets/js//app.js") {
+        Ok(rel) -> assertEq("norm_ok", rel, "assets/js/app.js"),
+        Err(e) -> panic("norm_ok failed: " + e),
+    };
+    assertTrue("norm_traversal_raw", match normalizeStaticRelPath("../etc/passwd") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("norm_traversal_pct", match normalizeStaticRelPath("assets/%2e%2e/secret.txt") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("norm_traversal_backslash", match normalizeStaticRelPath("assets\\..\\secret") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("norm_traversal_nul", match normalizeStaticRelPath("index.html%00.png") { Err(_) -> true, Ok(_) -> false });
+
+    match resolveStaticPath("/var/www/", "/", "index.html") {
+        Ok(p) -> assertEq("resolve_index", p, "/var/www/index.html"),
+        Err(e) -> panic("resolve_index failed: " + e),
+    };
+    match resolveStaticPath("/var/www", "/css/app.css", "index.html") {
+        Ok(p) -> assertEq("resolve_file", p, "/var/www/css/app.css"),
+        Err(e) -> panic("resolve_file failed: " + e),
+    };
+    assertTrue("resolve_reject_dotdot", match resolveStaticPath("/var/www", "/a/../../etc/hosts", "index.html") { Err(_) -> true, Ok(_) -> false })
+}
+
+def testProtoKernels(): Void = {
+    assertEq("lower", asciiLower("Content-Type"), "content-type");
+    assertEq("trim_ows", trimOws(" \t hello \t "), "hello");
+    assertTrue("tok_ok", isValidToken("X-Custom_Header.1"));
+    assertTrue("tok_space_bad", !isValidToken("Host "));
+    assertTrue("val_ok", isValidHeaderValue("text/html; charset=utf-8"));
+    assertTrue("val_crlf_bad", !isValidHeaderValue("ok\r\nEvil: 1"));
+
+    assertEqInt("hdr_end_ok", findHeaderEnd("GET / HTTP/1.1\r\nHost: a\r\n\r\nBODY"), 27);
+    assertEqInt("hdr_end_none", findHeaderEnd("GET / HTTP/1.1\r\nHost: a\r\n"), -1);
+    assertEqInt("crlf_ok", findCrlf("abc\r\ndef", 0), 3);
+
+    match parseRequestLine("POST /api/users?active=true HTTP/1.1") {
+        Ok(rl) -> {
+            assertEq("rl_method", rl.method, "POST");
+            assertEq("rl_path", rl.path, "/api/users");
+            assertEq("rl_query", rl.query, "active=true");
+            assertEqInt("rl_ver", rl.versionMinor, 1)
+        },
+        Err(e) -> panic("rl failed: " + e.message),
+    };
+    match parseRequestLine("GET / HTTP/2.0") {
+        Err(e) -> assertEqInt("rl_505", e.status, 505),
+        Ok(_) -> panic("expected 505 for HTTP/2.0"),
+    };
+    match parseRequestLine("BAD METHOD / HTTP/1.1") {
+        Err(e) -> assertEqInt("rl_400", e.status, 400),
+        Ok(_) -> panic("expected 400"),
+    };
+
+    match parseHeaderLine("X-Request-Id:   abc-123  ") {
+        Ok(h) -> {
+            assertEq("hdr_name", h.name, "x-request-id");
+            assertEq("hdr_val", h.value, "abc-123")
+        },
+        Err(e) -> panic("hdr failed: " + e.message),
+    };
+    // RFC 9112 §5.1: space before colon MUST be rejected
+    match parseHeaderLine("Transfer-Encoding : chunked") {
+        Err(e) -> assertEqInt("hdr_space_colon", e.status, 400),
+        Ok(_) -> panic("expected 400 for space before colon"),
+    };
+
+    match parseContentLengthStrict("1024") {
+        Ok(v) -> assertTrue("cl_1024", v == 1024i64),
+        Err(e) -> panic("cl failed: " + e.message),
+    };
+    assertTrue("cl_neg_reject", match parseContentLengthStrict("-5") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("cl_plus_reject", match parseContentLengthStrict("+5") { Err(_) -> true, Ok(_) -> false });
+    assertTrue("cl_overflow_reject", match parseContentLengthStrict("9999999999999999999") { Err(_) -> true, Ok(_) -> false });
+
+    match parseContentLengthHeaderValue("42, 42") {
+        Ok(v) -> assertTrue("cl_dup_same", v == 42i64),
+        Err(e) -> panic("cl_dup_same failed: " + e.message),
+    };
+    assertTrue("cl_dup_diff", match parseContentLengthHeaderValue("42, 43") { Err(e) -> e.status == 400, Ok(_) -> false });
+
+    assertTrue("te_ok", match validateTransferEncodingChunked("Chunked") { Ok(_) -> true, Err(_) -> false });
+    assertTrue("te_dup_reject", match validateTransferEncodingChunked("chunked, chunked") { Err(e) -> e.status == 400, Ok(_) -> false });
+
+    // Request Smuggling: BOTH Content-Length and Transfer-Encoding MUST be rejected with 400
+    let smuggleHdrs = [
+        RawHeader { name: "host", value: "example.com" },
+        RawHeader { name: "content-length", value: "10" },
+        RawHeader { name: "transfer-encoding", value: "chunked" },
+    ];
+    match resolveBodyFraming(smuggleHdrs, 1024i64) {
+        Err(e) -> assertEqInt("smuggle_cl_te", e.status, 400),
+        Ok(_) -> panic("CL+TE smuggling MUST be rejected"),
+    };
+
+    // Duplicate unequal Content-Length headers MUST be rejected with 400
+    let dupDiffHdrs = [
+        RawHeader { name: "content-length", value: "10" },
+        RawHeader { name: "content-length", value: "20" },
+    ];
+    match resolveBodyFraming(dupDiffHdrs, 1024i64) {
+        Err(e) -> assertEqInt("smuggle_dup_cl", e.status, 400),
+        Ok(_) -> panic("duplicate unequal Content-Length MUST be rejected"),
+    };
+
+    // Payload too large -> 413
+    let tooBigHdrs = [RawHeader { name: "content-length", value: "2048" }];
+    match resolveBodyFraming(tooBigHdrs, 1024i64) {
+        Err(e) -> assertEqInt("cl_413", e.status, 413),
+        Ok(_) -> panic("expected 413"),
+    };
+
+    match parseChunkSizeLine("1a;ext=val", 1024i64) {
+        Ok(sz) -> assertTrue("chunk_1a", sz == 26i64),
+        Err(e) -> panic("chunk_1a failed: " + e.message),
+    };
+    match parseChunkSizeLine("ff", 100i64) {
+        Err(e) -> assertEqInt("chunk_413", e.status, 413),
+        Ok(_) -> panic("expected 413 for oversized chunk"),
+    };
+
+    let head = "POST /submit HTTP/1.1\r\nHost: local\r\nContent-Length: 5";
+    match parseRequestHead(head, 16, 1024i64) {
+        Ok((rl, _, framing)) -> {
+            assertEq("head_path", rl.path, "/submit");
+            assertTrue("head_cl5", match framing { FramingContentLength(n) -> n == 5i64, _ -> false })
+        },
+        Err(e) -> panic("parseRequestHead failed: " + e.message),
+    };
+    match parseRequestHead("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3", 2, 1024i64) {
+        Err(e) -> assertEqInt("head_431", e.status, 431),
+        Ok(_) -> panic("expected 431 for too many headers"),
+    }
+}
+
+pub def main(): Void = {
+    testPathKernels();
+    testProtoKernels();
+    printLn("PASS [test_proto_path]")
+}

@@ -1,0 +1,242 @@
+/// Zero-port in-memory HTTP test client (`web.test`).
+///
+/// Dispatches directly through `Service svc Request Response` (such as a frozen `Router s`)
+/// with microsecond latency and full concurrency safety — zero sockets, zero ports.
+/// `TestClient svc` itself implements `Service (TestClient svc) Request TestResponse`.
+
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{DecodeErr}
+use web.core.{
+    Method, Get, Post, Put, Patch, Delete, Head, Options,
+    Headers, Request, Response, ResponseBody,
+    BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
+    FromJson, Service, call,
+    headersEmpty, headersGet, headersSet, headersToList,
+    requestNew, parseJsonAs, immBytesToString, stringToImmBytes,
+}
+
+/// Materialized response snapshot returned by `TestClient`.
+pub data TestResponse {
+    TestResponse {
+        status: Int,
+        headers: Headers,
+        bodyText: String,
+        bodyBytes: ImmArray Int,
+        raw: Response,
+    }
+}
+
+/// Zero-port in-memory HTTP test client generic over any `Service svc Request Response`.
+pub data TestClient svc {
+    TestClient {
+        service: svc,
+        defaultHeaders: Headers,
+    }
+}
+
+/// Create a `TestClient` wrapping any `Service svc Request Response` (e.g. `Router s`).
+pub def testClient(svc: svc): TestClient svc = TestClient {
+    service: svc,
+    defaultHeaders: headersEmpty(),
+}
+
+/// Return a copy of `client` with a default request header applied to every request.
+pub def testClientWithHeader(client: TestClient svc, name: String, value: String): TestClient svc =
+    TestClient {
+        service: client.service,
+        defaultHeaders: headersSet(client.defaultHeaders, name, value),
+    }
+
+def splitTargetPathQuery(target: String): (String, String) = {
+    let n = strLen(target);
+    let q = cellNew(-1);
+    let i = cell 0;
+    while (@i < n && @q < 0) {
+        if (strByteAt(target, @i) == 63) {
+            q <- @i
+        } else ();
+        i <- @i + 1
+    };
+    if (@q < 0) (target, "")
+    else (strSlice(target, 0, @q), strSlice(target, @q + 1, n))
+}
+
+def mergeHeaders(defaults: Headers, overrides: Headers): Headers = {
+    let cur = cell headersToList(overrides);
+    let acc = cell defaults;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                acc <- headersSet(@acc, k, v)
+            },
+        }
+    };
+    @acc
+}
+
+def materializeResponse(resp: Response): TestResponse = match resp.body {
+    BodyEmpty -> TestResponse {
+        status: resp.status,
+        headers: resp.headers,
+        bodyText: "",
+        bodyBytes: arrayFreeze(arrayNew(0, 0)),
+        raw: resp,
+    },
+    BodyText(s) -> TestResponse {
+        status: resp.status,
+        headers: resp.headers,
+        bodyText: s,
+        bodyBytes: stringToImmBytes(s),
+        raw: resp,
+    },
+    BodyBytes(bs) -> TestResponse {
+        status: resp.status,
+        headers: resp.headers,
+        bodyText: immBytesToString(bs),
+        bodyBytes: bs,
+        raw: resp,
+    },
+    BodyFile { path, offset: _, length: _ } -> TestResponse {
+        status: resp.status,
+        headers: resp.headers,
+        bodyText: path,
+        bodyBytes: stringToImmBytes(path),
+        raw: resp,
+    },
+    BodyStream { nextChunk } -> {
+        let out = bufNew();
+        let done = cell false;
+        while (!@done) {
+            match nextChunk() {
+                Some(chunk) -> bufPushStr(out, chunk),
+                None -> done <- true,
+            }
+        };
+        let collected = bufToString(out);
+        TestResponse {
+            status: resp.status,
+            headers: resp.headers,
+            bodyText: collected,
+            bodyBytes: stringToImmBytes(collected),
+            raw: resp,
+        }
+    },
+    BodyUpgrade { acceptKey, protocol: _, onUpgrade: _ } -> TestResponse {
+        status: resp.status,
+        headers: resp.headers,
+        bodyText: acceptKey,
+        bodyBytes: stringToImmBytes(acceptKey),
+        raw: resp,
+    },
+}
+
+/// Dispatch an explicit `Request` through `client` via `Service.call`.
+pub def (Service svc Request Response) => testSend(client: TestClient svc, req: Request): TestResponse = {
+    let merged = mergeHeaders(client.defaultHeaders, req.parts.headers);
+    let finalReq = requestNew(req.parts.method, req.parts.path, req.parts.rawQuery, merged, req.body);
+    materializeResponse(call(client.service, finalReq))
+}
+
+pub instance (Service svc Request Response) => Service (TestClient svc) Request TestResponse {
+    def call(client, req) = testSend(client, req)
+}
+
+/// Send a request with explicit `method`, `target` (`"/path?k=v"`), `headers`, and `body`.
+pub def (Service svc Request Response) => testRequest(
+    client: TestClient svc,
+    method: Method,
+    target: String,
+    headers: Headers,
+    body: String,
+): TestResponse = {
+    let (path, query) = splitTargetPathQuery(target);
+    let merged = mergeHeaders(client.defaultHeaders, headers);
+    let req = requestNew(method, path, query, merged, body);
+    materializeResponse(call(client.service, req))
+}
+
+/// Send a `GET` request to `target`.
+pub def (Service svc Request Response) => testGet(client: TestClient svc, target: String): TestResponse =
+    testRequest(client, Get, target, headersEmpty(), "")
+
+/// Send a `HEAD` request to `target`.
+pub def (Service svc Request Response) => testHead(client: TestClient svc, target: String): TestResponse =
+    testRequest(client, Head, target, headersEmpty(), "")
+
+/// Send an `OPTIONS` request to `target` with `headers`.
+pub def (Service svc Request Response) => testOptions(
+    client: TestClient svc,
+    target: String,
+    headers: Headers,
+): TestResponse =
+    testRequest(client, Options, target, headers, "")
+
+/// Send a `POST` request with `application/json` body `jsonBody`.
+pub def (Service svc Request Response) => testPostJson(
+    client: TestClient svc,
+    target: String,
+    jsonBody: String,
+): TestResponse =
+    testRequest(
+        client,
+        Post,
+        target,
+        headersSet(headersEmpty(), "content-type", "application/json"),
+        jsonBody,
+    )
+
+/// Send a `POST` request with `text/plain` body `body`.
+pub def (Service svc Request Response) => testPostText(
+    client: TestClient svc,
+    target: String,
+    body: String,
+): TestResponse =
+    testRequest(
+        client,
+        Post,
+        target,
+        headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8"),
+        body,
+    )
+
+/// Send a `PUT` request with `application/json` body `jsonBody`.
+pub def (Service svc Request Response) => testPutJson(
+    client: TestClient svc,
+    target: String,
+    jsonBody: String,
+): TestResponse =
+    testRequest(
+        client,
+        Put,
+        target,
+        headersSet(headersEmpty(), "content-type", "application/json"),
+        jsonBody,
+    )
+
+/// Send a `PATCH` request with `application/json` body `jsonBody`.
+pub def (Service svc Request Response) => testPatchJson(
+    client: TestClient svc,
+    target: String,
+    jsonBody: String,
+): TestResponse =
+    testRequest(
+        client,
+        Patch,
+        target,
+        headersSet(headersEmpty(), "content-type", "application/json"),
+        jsonBody,
+    )
+
+/// Send a `DELETE` request to `target`.
+pub def (Service svc Request Response) => testDelete(client: TestClient svc, target: String): TestResponse =
+    testRequest(client, Delete, target, headersEmpty(), "")
+
+/// Look up a response header (case-insensitive) on a `TestResponse`.
+pub def testRespHeader(resp: TestResponse, name: String): Option String =
+    headersGet(resp.headers, name)
+
+/// Decode a `TestResponse` body via `FromJson`.
+pub def (FromJson a) => testRespJson(resp: TestResponse): Result a DecodeErr =
+    parseJsonAs(resp.bodyText)

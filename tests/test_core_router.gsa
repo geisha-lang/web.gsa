@@ -1,0 +1,360 @@
+/// Tests for `web.core` (types, Generic FromJson/ToJson/FromQuery, 5 orthogonal concepts,
+/// 0..6 arg handlers with irrefutable param destructuring, Radix Trie Router, and `web.test.TestClient`).
+
+use std.codec.{DecodeErr}
+use std.str.{intToStr, strContains}
+use std.task.{parMap}
+use web.core.{
+    Method, Get, Post, Put, Delete, Head,
+    Headers, RequestParts, Request, Response, ResponseBody,
+    ApiError, BadRequest, Unauthorized, Forbidden, NotFound, Unprocessable, Internal,
+    FromJson, ToJson, FromQuery, Layer,
+    Path, Query, Header, Bearer, State, Opt, Json, Text, Bytes,
+    Route, Router,
+    headersEmpty, headersSet, headersAppend, headersGet, headersGetAll, headersRemove, headersLen,
+    requestNew, responseText, responseSetHeader,
+    parseJsonAs, encodeJsonString,
+    get, post, put, delete, scope, with, mount, fallback, buildRouter, routerLayer,
+}
+use web.test.{
+    testClient, testClientWithHeader, testGet, testHead, testPostJson, testPostText,
+    testPutJson, testDelete, testRequest, testRespHeader, testRespJson,
+}
+
+def assertEq(label: String, got: String, want: String): Void =
+    if (got != want) panic("FAIL [" + label + "]: got '" + got + "', want '" + want + "'") else ()
+
+def assertEqInt(label: String, got: Int, want: Int): Void =
+    if (got != want) panic("FAIL [" + label + "]: got " + intToStr(got) + ", want " + intToStr(want)) else ()
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (!cond) panic("FAIL [" + label + "]: expected true") else ()
+
+// --- Zero-keyword Generic JSON & Query DTOs ---
+
+pub data Address : FromJson, ToJson, Eq {
+    city: String,
+    zip: Int,
+}
+
+pub data CreateUserReq : FromJson, ToJson, Eq {
+    name: String,
+    age: Int,
+    nickname: Option String,
+    addr: Address,
+}
+
+pub data UserResp : FromJson, ToJson, Eq {
+    id: Int,
+    name: String,
+    age: Int,
+    tag: String,
+}
+
+pub data SearchQuery : FromQuery, Eq {
+    page: Int,
+    active: Bool,
+    q: Option String,
+}
+
+pub data AppState {
+    AppState { env: String, subName: String }
+}
+
+pub data SubState {
+    SubState { label: String }
+}
+
+// Custom static-dispatch Layer to verify tuple onion ordering
+pub data TraceLayer(String)
+
+pub instance Layer TraceLayer s {
+    def applyLayer(TraceLayer(tag), next) = (req: Request, st) -> {
+        let resp: Response = next(req, st);
+        let prev = match headersGet(resp.headers, "x-trace") {
+            Some(v) -> v + ",",
+            None -> "",
+        };
+        responseSetHeader(resp, "x-trace", prev + tag)
+    }
+}
+
+// --- 0..6 Parameter Handlers using PR #96 Irrefutable Parameter Pattern Destructuring ---
+
+def healthHandler(): String = "ok"
+
+def echoTextHandler(Text(body): Text): (Int, String) = (201, "echo:" + body)
+
+def getUserHandler(Path(uid): Path Int, State(app): State AppState): Result (Json UserResp) ApiError =
+    if (uid <= 0) Err(BadRequest("uid must be positive"))
+    else Ok(Json(UserResp { id: uid, name: "ada", age: 36, tag: app.env }))
+
+def multiPathHandler(Path((uid, slug)): Path (Int, String)): String =
+    intToStr(uid) + ":" + slug
+
+def searchHandler(Query(sq): Query SearchQuery): String = {
+    let qStr = match sq.q { Some(v) -> v, None -> "*" };
+    intToStr(sq.page) + "|" + (if (sq.active) "1" else "0") + "|" + qStr
+}
+
+// 6-argument handler: 5 FromRequestParts + 1 body-consuming FromRequest (Json) in final position!
+def updateUserHandler(
+    Bearer(tok): Bearer,
+    Path(uid): Path Int,
+    Query(sq): Query SearchQuery,
+    Header(hdrs): Header,
+    State(app): State AppState,
+    Json(body): Json CreateUserReq,
+): Result (Json UserResp) ApiError = {
+    let custom = match headersGet(hdrs, "x-client") { Some(v) -> v, None -> "none" };
+    let nick = match body.nickname { Some(n) -> n, None -> "-" };
+    Ok(Json(UserResp {
+        id: uid,
+        name: body.name + "/" + nick,
+        age: body.age + sq.page,
+        tag: tok + "|" + custom + "|" + app.env + "|" + body.addr.city,
+    }))
+}
+
+def optBearerHandler(Opt(tokOpt): Opt Bearer): String = match tokOpt {
+    Some(Bearer(t)) -> "auth:" + t,
+    None -> "anon",
+}
+
+def bytesHandler(Bytes(bs): Bytes): String = "len=" + intToStr(immArrayLen(bs))
+
+def subStateHandler(State(sub): State SubState): String = "sub:" + sub.label
+
+def wildcardHandler(Path(rest): Path String): String = "wild:" + rest
+
+def customFallback(parts: RequestParts): (Int, String) = (404, "custom-404:" + parts.path)
+
+def testHeaders(): Void = {
+    let h0 = headersEmpty();
+    let h1 = headersSet(h0, "Content-Type", "application/json");
+    let h2 = headersAppend(h1, "Set-Cookie", "a=1");
+    let h3 = headersAppend(h2, "set-cookie", "b=2");
+    assertEqInt("hdr_len", headersLen(h3), 2);
+    assertEq("hdr_ci", match headersGet(h3, "content-type") { Some(v) -> v, None -> "" }, "application/json");
+    let cookies = headersGetAll(h3, "SET-COOKIE");
+    match cookies {
+        Cons(c1, Cons(c2, Nil)) -> {
+            assertEq("cookie1", c1, "a=1");
+            assertEq("cookie2", c2, "b=2")
+        },
+        _ -> panic("expected 2 cookies"),
+    };
+    let h4 = headersRemove(h3, "SET-COOKIE");
+    assertEqInt("hdr_removed", headersLen(h4), 1)
+}
+
+def testGenericJsonErrors(): Void = {
+    let req0 = CreateUserReq {
+        name: "Ada",
+        age: 36,
+        nickname: None,
+        addr: Address { city: "London", zip: 10001 },
+    };
+    let encoded = encodeJsonString(req0);
+    match parseJsonAs(encoded) {
+        Ok(req1) -> assertTrue("json_roundtrip", req1 == req0),
+        Err(e) -> panic("json_roundtrip failed: " + e.path + " " + e.message),
+    };
+    // Missing nested field reports exact $.addr.zip path!
+    let badNested: Result CreateUserReq DecodeErr = parseJsonAs("{\"name\":\"Ada\",\"age\":36,\"addr\":{\"city\":\"London\"}}");
+    match badNested {
+        Err(e) -> assertEq("nested_err_path", e.path, "$.addr.zip"),
+        Ok(_) -> panic("expected missing $.addr.zip error"),
+    };
+    // Wrong type in nested field reports exact $.addr.zip path!
+    let badType: Result CreateUserReq DecodeErr = parseJsonAs("{\"name\":\"Ada\",\"age\":36,\"addr\":{\"city\":\"London\",\"zip\":\"nope\"}}");
+    match badType {
+        Err(e) -> assertEq("type_err_path", e.path, "$.addr.zip"),
+        Ok(_) -> panic("expected type error at $.addr.zip"),
+    }
+}
+
+def testRouterConflicts(): Void = {
+    assertTrue(
+        "dup_route",
+        match buildRouter((), [get("/a", healthHandler), get("/a", healthHandler)]) { Err(_) -> true, Ok(_) -> false },
+    );
+    assertTrue(
+        "conflict_param_name",
+        match buildRouter((), [get("/users/:id", healthHandler), get("/users/:uid/posts", healthHandler)]) {
+            Err(_) -> true,
+            Ok(_) -> false,
+        },
+    );
+    assertTrue(
+        "non_final_wildcard",
+        match buildRouter((), [get("/files/*path/extra", healthHandler)]) { Err(_) -> true, Ok(_) -> false },
+    )
+}
+
+def testRouterAndTestClient(): Void = {
+    let appState = AppState { env: "prod", subName: "admin" };
+    let routes: List (Route AppState) = [
+        get("/health", healthHandler),
+        post("/echo", echoTextHandler),
+        post("/bytes", bytesHandler),
+        get("/opt", optBearerHandler),
+        get("/search", searchHandler),
+        get("/users/me", () -> "static-me"),
+        get("/users/:uid", getUserHandler),
+        put("/users/:uid", updateUserHandler),
+        get("/users/:uid/items/:slug", multiPathHandler),
+        get("/files/*path", wildcardHandler),
+        scope("/api/v1", [
+            with((TraceLayer("outer"), TraceLayer("inner")), [
+                get("/ping", () -> "pong"),
+            ]),
+        ]),
+        mount("/admin", (s: AppState) -> SubState { label: s.subName }, [
+            get("/info", subStateHandler),
+        ]),
+        fallback(customFallback),
+    ];
+    let router = match buildRouter(appState, routes) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildRouter failed: " + e),
+    };
+    let client = testClient(router);
+
+    // 0-arg GET
+    let rHealth = testGet(client, "/health");
+    assertEqInt("health_status", rHealth.status, 200);
+    assertEq("health_body", rHealth.bodyText, "ok");
+
+    // Automatic HEAD fallback to GET (preserves Content-Length, strips body)
+    let rHead = testHead(client, "/health");
+    assertEqInt("head_status", rHead.status, 200);
+    assertEq("head_body_empty", rHead.bodyText, "");
+    assertEq("head_cl", match testRespHeader(rHead, "content-length") { Some(v) -> v, None -> "" }, "2");
+
+    // Automatic 405 Method Not Allowed + Allow header
+    let r405 = testDelete(client, "/health");
+    assertEqInt("405_status", r405.status, 405);
+    let allow = match testRespHeader(r405, "allow") { Some(v) -> v, None -> "" };
+    assertTrue("405_allow_get", strContains(allow, "GET"));
+    assertTrue("405_allow_head", strContains(allow, "HEAD"));
+
+    // Static priority over :param (/users/me vs /users/:uid)
+    let rMe = testGet(client, "/users/me");
+    assertEq("static_over_param", rMe.bodyText, "static-me");
+
+    // 2-arg handler with Path Int + State
+    let rUser = testGet(client, "/users/42");
+    assertEqInt("user_status", rUser.status, 200);
+    let uRes: Result UserResp DecodeErr = testRespJson(rUser);
+    match uRes {
+        Ok(u) -> {
+            assertEqInt("user_id", u.id, 42);
+            assertEq("user_tag", u.tag, "prod")
+        },
+        Err(e) -> panic("user json decode failed: " + e.message),
+    };
+
+    // Handler returning Err(BadRequest)
+    let rBadUid = testGet(client, "/users/0");
+    assertEqInt("bad_uid_400", rBadUid.status, 400);
+
+    // Multi-param tuple Path((uid, slug))
+    let rMulti = testGet(client, "/users/7/items/hello%20world");
+    assertEq("multi_path", rMulti.bodyText, "7:hello world");
+
+    // Wildcard route
+    let rWild = testGet(client, "/files/a/b/c.txt");
+    assertEq("wildcard", rWild.bodyText, "wild:a/b/c.txt");
+
+    // Generic FromQuery
+    let rSearch = testGet(client, "/search?page=3&active=true&q=geisha+web");
+    assertEq("query_ok", rSearch.bodyText, "3|1|geisha web");
+
+    // 6-arg handler: Bearer + Path + Query + Header + State + Json
+    let putHdrs = headersSet(
+        headersSet(
+            headersSet(headersEmpty(), "authorization", "Bearer tok-99"),
+            "x-client",
+            "cli",
+        ),
+        "content-type",
+        "application/json",
+    );
+    let rPut = testRequest(
+        client,
+        Put,
+        "/users/9?page=2&active=1",
+        putHdrs,
+        "{\"name\":\"Grace\",\"age\":40,\"nickname\":\"hopper\",\"addr\":{\"city\":\"NYC\",\"zip\":10001}}",
+    );
+    assertEqInt("put6_status", rPut.status, 200);
+    let putRes: Result UserResp DecodeErr = testRespJson(rPut);
+    match putRes {
+        Ok(u) -> {
+            assertEqInt("put6_id", u.id, 9);
+            assertEq("put6_name", u.name, "Grace/hopper");
+            assertEqInt("put6_age", u.age, 42);
+            assertEq("put6_tag", u.tag, "tok-99|cli|prod|NYC")
+        },
+        Err(e) -> panic("put6 json failed: " + e.message),
+    };
+
+    // 6-arg handler rejects invalid JSON field with 422 + $.addr.zip path
+    let rPut422 = testRequest(
+        client,
+        Put,
+        "/users/9?page=2&active=1",
+        putHdrs,
+        "{\"name\":\"Grace\",\"age\":40,\"addr\":{\"city\":\"NYC\"}}",
+    );
+    assertEqInt("put6_422", rPut422.status, 422);
+    assertTrue("put6_422_path", strContains(rPut422.bodyText, "$.addr.zip"));
+
+    // Opt(Bearer) extractor
+    assertEq("opt_none", testGet(client, "/opt").bodyText, "anon");
+    let authClient = testClientWithHeader(client, "authorization", "Bearer secret-1");
+    assertEq("opt_some", testGet(authClient, "/opt").bodyText, "auth:secret-1");
+
+    // Text & Bytes body extractors
+    let rEcho = testPostText(client, "/echo", "hello");
+    assertEqInt("echo_201", rEcho.status, 201);
+    assertEq("echo_text", rEcho.bodyText, "echo:hello");
+    assertEq("bytes_len", testPostText(client, "/bytes", "abcdef").bodyText, "len=6");
+
+    // Scope + heterogeneous tuple Layer (outer, inner): response unwinds inner then outer
+    let rPing = testGet(client, "/api/v1/ping");
+    assertEq("scope_body", rPing.bodyText, "pong");
+    assertEq("layer_onion", match testRespHeader(rPing, "x-trace") { Some(v) -> v, None -> "" }, "inner,outer");
+
+    // Mount with state projection
+    let rAdmin = testGet(client, "/admin/info");
+    assertEq("mount_body", rAdmin.bodyText, "sub:admin");
+
+    // Custom fallback
+    let r404 = testGet(client, "/missing/path");
+    assertEqInt("fallback_404", r404.status, 404);
+    assertEq("fallback_body", r404.bodyText, "custom-404:/missing/path");
+
+    // Parallel Send verification: dispatch concurrently across worker threads via parMap
+    let ids = [1, 2, 3, 4, 5, 6, 7, 8];
+    let statuses = parMap(ids, id -> testGet(client, "/users/" + intToStr(id)).status);
+    let cur = cell statuses;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(st, rest) -> {
+                assertEqInt("par_status", st, 200);
+                cur <- rest
+            },
+        }
+    }
+}
+
+pub def main(): Void = {
+    testHeaders();
+    testGenericJsonErrors();
+    testRouterConflicts();
+    testRouterAndTestClient();
+    printLn("PASS [test_core_router]")
+}

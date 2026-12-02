@@ -1,0 +1,2008 @@
+/// Pure-Geisha cross-target core of the official Geisha Web framework (`web.core`).
+///
+/// Zero `sys.net` / zero C dependencies — compiles cleanly to `native`, `wasm-gc`, and `js`.
+///
+/// Architecture:
+/// - HTTP value types: `Method`, opaque case-insensitive `Headers`, `RequestParts`, `Request`,
+///   `ResponseBody`, `Response`, `ApiError`, and transport-agnostic `UpgradeConn` / `WsFrame`.
+/// - Zero-keyword Generic codecs (`FromJson`, `ToJson`, `FromQuery`) powered by `KnownLabel` /
+///   `Field` / `Ctor` / `Prod` / `Sum` / `Unit` with `$.field` error paths.
+/// - Five orthogonal open concepts:
+///   1. `FromRequestParts s a` & `FromRequest s a` (type-level single-body-consumer guarantee)
+///   2. `WebHandler h s` (0..6 parameter function instances with irrefutable destructuring)
+///   3. `IntoResponse r`
+///   4. `Layer l s` + static tuple composition `Layer (l1, l2) s`
+///   5. `Service svc req resp | svc -> req resp`
+/// - Declarative `Route s` ADT tree compiled into an immutable `Send` Radix Trie `Router s`.
+
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj, DecodeErr, makeErr, formatErr}
+use std.list.{listAppend, listLen, listRev}
+use std.str.{intToStr, i64ToStr, parseInt, parseInt64, strStartsWith, strJoin}
+use json.{parse as jsonParse, stringify as jsonStringify, stringifyPretty as jsonStringifyPretty}
+use web.path.{percentDecode, formDecode, splitPathSegments}
+use web.proto.{asciiLower, trimOws}
+
+// ============================================================================
+// 1. Core HTTP Types
+// ============================================================================
+
+/// HTTP request method.
+pub data Method : Eq {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+    Other(String),
+}
+
+/// Format a `Method` as its uppercase wire-protocol token.
+pub def methodToString(m: Method): String = match m {
+    Get -> "GET",
+    Post -> "POST",
+    Put -> "PUT",
+    Patch -> "PATCH",
+    Delete -> "DELETE",
+    Head -> "HEAD",
+    Options -> "OPTIONS",
+    Other(s) -> s,
+}
+
+/// Parse an HTTP method token into a `Method`.
+pub def methodFromString(s: String): Method =
+    if (s == "GET") Get
+    else if (s == "POST") Post
+    else if (s == "PUT") Put
+    else if (s == "PATCH") Patch
+    else if (s == "DELETE") Delete
+    else if (s == "HEAD") Head
+    else if (s == "OPTIONS") Options
+    else Other(s)
+
+/// Case-insensitive, immutable, `Send`-safe HTTP header map.
+///
+/// Keys are normalized to ASCII lowercase; multiple values per header name
+/// (such as `Set-Cookie` or `Accept`) are preserved in insertion order.
+pub opaque data Headers {
+    Headers { entries: List(String, List String) }
+}
+
+/// Construct an empty `Headers` collection.
+pub def headersEmpty(): Headers = Headers { entries: Nil }
+
+def headersLookupEntry(entries: List (String, List String), key: String): Option (List String) = match entries {
+    Nil -> None,
+    Cons((k, vs), rest) -> if (k == key) Some(vs) else headersLookupEntry(rest, key),
+}
+
+def headersReplaceEntry(
+    entries: List (String, List String),
+    key: String,
+    vals: List String,
+): List (String, List String) = {
+    let cur = cell entries;
+    let out: Cell (List (String, List String)) = cell Nil;
+    let replaced = cell false;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, vs), rest) -> {
+                cur <- rest;
+                if (k == key) {
+                    out <- Cons((key, vals), @out);
+                    replaced <- true
+                } else {
+                    out <- Cons((k, vs), @out)
+                }
+            },
+        }
+    };
+    let res = if (@replaced) @out else Cons((key, vals), @out);
+    listRev(res)
+}
+
+/// Set header `name` (case-insensitive) to a single `value`, replacing any previous values.
+pub def headersSet(h: Headers, name: String, value: String): Headers = {
+    let key = asciiLower(name);
+    match h {
+        Headers { entries } -> Headers { entries: headersReplaceEntry(entries, key, [value]) },
+    }
+}
+
+/// Append `value` to header `name` (case-insensitive), preserving existing values.
+pub def headersAppend(h: Headers, name: String, value: String): Headers = {
+    let key = asciiLower(name);
+    match h {
+        Headers { entries } -> match headersLookupEntry(entries, key) {
+            None -> Headers { entries: listAppend(entries, [(key, [value])]) },
+            Some(vs) -> Headers { entries: headersReplaceEntry(entries, key, listAppend(vs, [value])) },
+        },
+    }
+}
+
+/// Remove all values for header `name` (case-insensitive).
+pub def headersRemove(h: Headers, name: String): Headers = {
+    let key = asciiLower(name);
+    match h {
+        Headers { entries } -> {
+            let cur = cell entries;
+            let out: Cell (List (String, List String)) = cell Nil;
+            while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons((k, vs), rest) -> {
+                        cur <- rest;
+                        if (k != key) {
+                            out <- Cons((k, vs), @out)
+                        } else ()
+                    },
+                }
+            };
+            Headers { entries: listRev(@out) }
+        },
+    }
+}
+
+/// Look up the first value of header `name` (case-insensitive).
+pub def headersGet(h: Headers, name: String): Option String = {
+    let key = asciiLower(name);
+    match h {
+        Headers { entries } -> match headersLookupEntry(entries, key) {
+            Some(Cons(v, _)) -> Some(v),
+            _ -> None,
+        },
+    }
+}
+
+/// Look up all values of header `name` (case-insensitive) in insertion order.
+pub def headersGetAll(h: Headers, name: String): List String = {
+    let key = asciiLower(name);
+    match h {
+        Headers { entries } -> match headersLookupEntry(entries, key) {
+            Some(vs) -> vs,
+            None -> Nil,
+        },
+    }
+}
+
+/// Return `true` iff header `name` (case-insensitive) is present.
+pub def headersHas(h: Headers, name: String): Bool = match headersGet(h, name) {
+    Some(_) -> true,
+    None -> false,
+}
+
+/// Construct `Headers` from a list of `(name, value)` pairs (preserving multi-value headers).
+pub def headersFromList(pairs: List (String, String)): Headers = {
+    let cur = cell pairs;
+    let acc = cell headersEmpty();
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                acc <- headersAppend(@acc, k, v)
+            },
+        }
+    };
+    @acc
+}
+
+/// Flatten `Headers` into a list of `(lowercased_name, value)` pairs.
+pub def headersToList(h: Headers): List (String, String) = match h {
+    Headers { entries } -> {
+        let cur = cell entries;
+        let out: Cell (List (String, String)) = cell Nil;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons((k, vs), rest) -> {
+                    cur <- rest;
+                    let vc = cell vs;
+                    while (match @vc { Nil -> false, Cons(_, _) -> true }) {
+                        match @vc {
+                            Nil -> (),
+                            Cons(v, vr) -> {
+                                vc <- vr;
+                                out <- Cons((k, v), @out)
+                            },
+                        }
+                    }
+                },
+            }
+        };
+        listRev(@out)
+    },
+}
+
+/// Return the number of distinct header names in `h`.
+pub def headersLen(h: Headers): Int = match h {
+    Headers { entries } -> listLen(entries),
+}
+
+/// Non-body metadata of an HTTP request (used by `FromRequestParts` extractors).
+pub data RequestParts {
+    RequestParts {
+        method: Method,
+        path: String,
+        rawQuery: String,
+        headers: Headers,
+        pathParams: List (String, String),
+        extensions: List (String, String),
+    }
+}
+
+/// Full incoming HTTP request (metadata + body payload).
+pub data Request {
+    Request {
+        parts: RequestParts,
+        body: String,
+        bodyBytes: Option (ImmArray Int),
+    }
+}
+
+/// Construct a `Request` with UTF-8 string body.
+pub def requestNew(method: Method, path: String, rawQuery: String, headers: Headers, body: String): Request =
+    Request {
+        parts: RequestParts {
+            method: method,
+            path: path,
+            rawQuery: rawQuery,
+            headers: headers,
+            pathParams: Nil,
+            extensions: Nil,
+        },
+        body: body,
+        bodyBytes: None,
+    }
+
+/// Construct a `Request` carrying binary-safe `ImmArray Int` bytes (each `0..255`).
+pub def requestWithBytes(
+    method: Method,
+    path: String,
+    rawQuery: String,
+    headers: Headers,
+    rawBytes: ImmArray Int,
+): Request =
+    Request {
+        parts: RequestParts {
+            method: method,
+            path: path,
+            rawQuery: rawQuery,
+            headers: headers,
+            pathParams: Nil,
+            extensions: Nil,
+        },
+        body: "",
+        bodyBytes: Some(rawBytes),
+    }
+
+/// Look up a named extension value attached by middleware (e.g. `"request_id"`, `"auth_subject"`).
+pub def requestExtension(parts: RequestParts, key: String): Option String = {
+    let cur = cell parts.extensions;
+    let res: Cell (Option String) = cell None;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                if (k == key) {
+                    res <- Some(v);
+                    cur <- Nil
+                } else {
+                    cur <- rest
+                }
+            },
+        }
+    };
+    @res
+}
+
+/// Return a copy of `req` with extension `(key, val)` attached.
+pub def requestSetExtension(req: Request, key: String, val: String): Request = {
+    let p = req.parts;
+    Request {
+        parts: RequestParts {
+            method: p.method,
+            path: p.path,
+            rawQuery: p.rawQuery,
+            headers: p.headers,
+            pathParams: p.pathParams,
+            extensions: Cons((key, val), p.extensions),
+        },
+        body: req.body,
+        bodyBytes: req.bodyBytes,
+    }
+}
+
+/// Return a copy of `req` with header `(name, val)` set.
+pub def requestSetHeader(req: Request, name: String, val: String): Request = {
+    let p = req.parts;
+    Request {
+        parts: RequestParts {
+            method: p.method,
+            path: p.path,
+            rawQuery: p.rawQuery,
+            headers: headersSet(p.headers, name, val),
+            pathParams: p.pathParams,
+            extensions: p.extensions,
+        },
+        body: req.body,
+        bodyBytes: req.bodyBytes,
+    }
+}
+
+/// Return a copy of `req` with `pathParams` attached by the router.
+pub def requestWithPathParams(req: Request, params: List (String, String)): Request = {
+    let p = req.parts;
+    Request {
+        parts: RequestParts {
+            method: p.method,
+            path: p.path,
+            rawQuery: p.rawQuery,
+            headers: p.headers,
+            pathParams: params,
+            extensions: p.extensions,
+        },
+        body: req.body,
+        bodyBytes: req.bodyBytes,
+    }
+}
+
+/// Transport-agnostic WebSocket frame passed across `UpgradeConn` (zero `sys.net` dependency).
+pub data WsFrame : Eq {
+    WsFrameText(String),
+    WsFramePing(String),
+    WsFramePong(String),
+    WsFrameClose(Int, String),
+}
+
+/// Transport-agnostic upgraded WebSocket connection handle (backed by `net.ws.WsConn` on native).
+pub data UpgradeConn {
+    UpgradeConn {
+        recv: () -> Result WsFrame String,
+        sendText: (String) -> Result Void String,
+        sendPing: (String) -> Result Void String,
+        sendPong: (String) -> Result Void String,
+        sendClose: (Int, String) -> Result Void String,
+        close: () -> Void,
+    }
+}
+
+/// HTTP response payload representation.
+pub data ResponseBody {
+    BodyEmpty,
+    BodyText(String),
+    BodyBytes(ImmArray Int),
+    BodyFile { path: String, offset: Int64, length: Int64 },
+    BodyStream { nextChunk: () -> Option String },
+    BodyUpgrade { acceptKey: String, protocol: Option String, onUpgrade: (UpgradeConn) -> Void },
+}
+
+/// Outgoing HTTP response.
+pub data Response {
+    Response {
+        status: Int,
+        headers: Headers,
+        body: ResponseBody,
+    }
+}
+
+/// Construct a `Response` with empty body.
+pub def responseEmpty(status: Int): Response =
+    Response { status: status, headers: headersEmpty(), body: BodyEmpty }
+
+/// Construct a `text/plain; charset=utf-8` response.
+pub def responseText(status: Int, text: String): Response =
+    Response {
+        status: status,
+        headers: headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8"),
+        body: BodyText(text),
+    }
+
+/// Construct a `text/html; charset=utf-8` response.
+pub def responseHtml(status: Int, html: String): Response =
+    Response {
+        status: status,
+        headers: headersSet(headersEmpty(), "content-type", "text/html; charset=utf-8"),
+        body: BodyText(html),
+    }
+
+/// Construct an `application/json; charset=utf-8` response from serialized JSON text.
+pub def responseJsonRaw(status: Int, jsonStr: String): Response =
+    Response {
+        status: status,
+        headers: headersSet(headersEmpty(), "content-type", "application/json; charset=utf-8"),
+        body: BodyText(jsonStr),
+    }
+
+/// Construct a binary-safe `Response` from an `ImmArray Int` of bytes (`0..255`).
+pub def responseBytes(status: Int, contentType: String, raw: ImmArray Int): Response =
+    Response {
+        status: status,
+        headers: headersSet(headersEmpty(), "content-type", contentType),
+        body: BodyBytes(raw),
+    }
+
+/// Construct a lazy pull-based Server-Sent Events (`text/event-stream`) response.
+///
+/// Each invocation of `nextChunk()` yields `Some(frame)` (formatted with `sseData`/`sseEvent`)
+/// to be flushed immediately as an HTTP/1.1 chunk, or `None` to terminate the stream.
+pub def sseStream(nextChunk: () -> Option String): Response = {
+    let h0 = headersSet(headersEmpty(), "content-type", "text/event-stream; charset=utf-8");
+    let h1 = headersSet(h0, "cache-control", "no-cache");
+    let h2 = headersSet(h1, "connection", "keep-alive");
+    Response {
+        status: 200,
+        headers: h2,
+        body: BodyStream { nextChunk: nextChunk },
+    }
+}
+
+/// Construct a Server-Sent Events (`text/event-stream`) response from an imperative
+/// `emit` producer callback (use `sseStream` for unbounded real-time streaming).
+pub def sseResponse(onStream: ((String) -> Result Void String) -> Void): Response = {
+    let chunksRev: Cell (List String) = cell Nil;
+    onStream(chunk -> {
+        chunksRev <- Cons(chunk, @chunksRev);
+        Ok(())
+    });
+    let queue: Cell (List String) = cell listRev(@chunksRev);
+    sseStream(() -> match @queue {
+        Nil -> None,
+        Cons(c, rest) -> {
+            queue <- rest;
+            Some(c)
+        },
+    })
+}
+
+/// Format a Server-Sent Events data-only frame (`data: <payload>\n\n`).
+pub def sseData(payload: String): String = "data: " + payload + "\n\n"
+
+/// Format a named Server-Sent Events frame (`event: <name>\ndata: <payload>\n\n`).
+pub def sseEvent(eventName: String, payload: String): String =
+    "event: " + eventName + "\ndata: " + payload + "\n\n"
+
+/// Set header `(name, val)` on `resp`, replacing any prior values.
+pub def responseSetHeader(resp: Response, name: String, val: String): Response =
+    Response {
+        status: resp.status,
+        headers: headersSet(resp.headers, name, val),
+        body: resp.body,
+    }
+
+/// Append header `(name, val)` on `resp`, preserving prior values.
+pub def responseAppendHeader(resp: Response, name: String, val: String): Response =
+    Response {
+        status: resp.status,
+        headers: headersAppend(resp.headers, name, val),
+        body: resp.body,
+    }
+
+/// Override the HTTP status code on `resp`.
+pub def responseWithStatus(resp: Response, status: Int): Response =
+    Response {
+        status: status,
+        headers: resp.headers,
+        body: resp.body,
+    }
+
+/// Canonical HTTP/1.1 reason phrase for standard status codes.
+pub def reasonPhrase(status: Int): String =
+    if (status == 101) "Switching Protocols"
+    else if (status == 200) "OK"
+    else if (status == 201) "Created"
+    else if (status == 202) "Accepted"
+    else if (status == 204) "No Content"
+    else if (status == 206) "Partial Content"
+    else if (status == 301) "Moved Permanently"
+    else if (status == 302) "Found"
+    else if (status == 304) "Not Modified"
+    else if (status == 307) "Temporary Redirect"
+    else if (status == 308) "Permanent Redirect"
+    else if (status == 400) "Bad Request"
+    else if (status == 401) "Unauthorized"
+    else if (status == 403) "Forbidden"
+    else if (status == 404) "Not Found"
+    else if (status == 405) "Method Not Allowed"
+    else if (status == 411) "Length Required"
+    else if (status == 413) "Payload Too Large"
+    else if (status == 414) "URI Too Long"
+    else if (status == 416) "Range Not Satisfiable"
+    else if (status == 422) "Unprocessable Entity"
+    else if (status == 426) "Upgrade Required"
+    else if (status == 431) "Request Header Fields Too Large"
+    else if (status == 500) "Internal Server Error"
+    else if (status == 501) "Not Implemented"
+    else if (status == 503) "Service Unavailable"
+    else if (status == 505) "HTTP Version Not Supported"
+    else "OK"
+
+/// Unified structured HTTP API error type.
+pub data ApiError : Eq {
+    BadRequest(String),
+    Unauthorized(String),
+    Forbidden(String),
+    NotFound(String),
+    MethodNotAllowed(String),
+    Unprocessable(String),
+    PayloadTooLarge(String),
+    Internal(String),
+}
+
+/// Map an `ApiError` to its HTTP status code.
+pub def apiErrorStatus(err: ApiError): Int = match err {
+    BadRequest(_) -> 400,
+    Unauthorized(_) -> 401,
+    Forbidden(_) -> 403,
+    NotFound(_) -> 404,
+    MethodNotAllowed(_) -> 405,
+    Unprocessable(_) -> 422,
+    PayloadTooLarge(_) -> 413,
+    Internal(_) -> 500,
+}
+
+/// Extract the human-readable error message from an `ApiError`.
+pub def apiErrorMessage(err: ApiError): String = match err {
+    BadRequest(m) -> m,
+    Unauthorized(m) -> m,
+    Forbidden(m) -> m,
+    NotFound(m) -> m,
+    MethodNotAllowed(m) -> m,
+    Unprocessable(m) -> m,
+    PayloadTooLarge(m) -> m,
+    Internal(m) -> m,
+}
+
+// ============================================================================
+// 2. Zero-Keyword Generic JSON Serialization & Deserialization
+// ============================================================================
+
+/// Generic JSON deserialization concept (`data Req : FromJson { ... }`).
+///
+/// Uses Geisha's compile-time phantom labels (`KnownLabel`, `Field l a`, `Ctor l a`)
+/// for zero-boilerplate decoding with structured `$.field` error paths.
+pub concept FromJson a {
+    fromJson: Value -> Result a DecodeErr
+}
+
+/// Generic JSON serialization concept (`data Resp : ToJson { ... }`).
+pub concept ToJson a {
+    toJson: a -> Value
+}
+
+def lookupJsonField(fs: List (String, Value), key: String): Option Value = match fs {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else lookupJsonField(rest, key),
+}
+
+def prependJsonPath(seg: String, e: DecodeErr): DecodeErr =
+    if (e.path == "$" || strLen(e.path) == 0) {
+        makeErr("$." + seg, e.message)
+    } else if (strStartsWith(e.path, "$.")) {
+        makeErr("$." + seg + strSlice(e.path, 1, strLen(e.path)), e.message)
+    } else if (strStartsWith(e.path, "$[")) {
+        makeErr("$." + seg + strSlice(e.path, 1, strLen(e.path)), e.message)
+    } else {
+        makeErr("$." + seg + "." + e.path, e.message)
+    }
+
+def prependJsonIndex(idx: Int, e: DecodeErr): DecodeErr = {
+    let prefix = "$[" + intToStr(idx) + "]";
+    if (e.path == "$" || strLen(e.path) == 0) {
+        makeErr(prefix, e.message)
+    } else if (strStartsWith(e.path, "$")) {
+        makeErr(prefix + strSlice(e.path, 1, strLen(e.path)), e.message)
+    } else {
+        makeErr(prefix + "." + e.path, e.message)
+    }
+}
+
+pub instance FromJson Unit {
+    def fromJson(v) = match v {
+        VNull -> Ok(Unit),
+        _ -> Err(makeErr("$", "expected null")),
+    }
+}
+
+pub instance FromJson Bool {
+    def fromJson(v) = match v {
+        VBool(b) -> Ok(b),
+        _ -> Err(makeErr("$", "expected boolean")),
+    }
+}
+
+pub instance FromJson Int {
+    def fromJson(v) = match v {
+        VInt(n) ->
+            if (n < -2147483648i64 || n > 2147483647i64) Err(makeErr("$", "integer out of 32-bit Int range"))
+            else Ok(i64ToInt(n)),
+        _ -> Err(makeErr("$", "expected integer")),
+    }
+}
+
+pub instance FromJson Int64 {
+    def fromJson(v) = match v {
+        VInt(n) -> Ok(n),
+        _ -> Err(makeErr("$", "expected 64-bit integer")),
+    }
+}
+
+pub instance FromJson Float {
+    def fromJson(v) = match v {
+        VFloat(f) -> Ok(f),
+        VInt(n) -> Ok(i64ToFloat(n)),
+        _ -> Err(makeErr("$", "expected number")),
+    }
+}
+
+pub instance FromJson String {
+    def fromJson(v) = match v {
+        VStr(s) -> Ok(s),
+        _ -> Err(makeErr("$", "expected string")),
+    }
+}
+
+pub instance FromJson Value {
+    def fromJson(v) = Ok(v)
+}
+
+pub instance (FromJson a) => FromJson (Option a) {
+    def fromJson(v) = match v {
+        VNull -> Ok(None),
+        other -> match fromJson(other) {
+            Ok(x) -> Ok(Some(x)),
+            Err(e) -> Err(e),
+        },
+    }
+}
+
+pub instance (FromJson a) => FromJson (List a) {
+    def fromJson(v) = match v {
+        VArr(xs) -> {
+            let cur = cell xs;
+            let idx = cell 0;
+            let out: Cell (List a) = cell Nil;
+            let err: Cell (Option DecodeErr) = cell None;
+            while (match @cur { Nil -> false, Cons(_, _) -> true } && match @err { None -> true, Some(_) -> false }) {
+                match @cur {
+                    Nil -> (),
+                    Cons(item, rest) -> {
+                        cur <- rest;
+                        match fromJson(item) {
+                            Ok(val) -> {
+                                out <- Cons(val, @out);
+                                idx <- @idx + 1
+                            },
+                            Err(e) -> err <- Some(prependJsonIndex(@idx, e)),
+                        }
+                    },
+                }
+            };
+            match @err {
+                Some(e) -> Err(e),
+                None -> Ok(listRev(@out)),
+            }
+        },
+        _ -> Err(makeErr("$", "expected array")),
+    }
+}
+
+pub instance (KnownLabel l, FromJson a) => FromJson (Field l a) {
+    def fromJson(v) = withField((key, wrap) -> match v {
+        VObj(fs) -> match lookupJsonField(fs, key) {
+            Some(fv) -> match fromJson(fv) {
+                Ok(x) -> Ok(wrap(x)),
+                Err(e) -> Err(prependJsonPath(key, e)),
+            },
+            None -> match fromJson(VNull) {
+                Ok(x) -> Ok(wrap(x)),
+                Err(_) -> Err(makeErr("$." + key, "missing required field")),
+            },
+        },
+        _ -> Err(makeErr("$", "expected JSON object for field " + key)),
+    })
+}
+
+pub instance (KnownLabel l, FromJson a) => FromJson (Ctor l a) {
+    def fromJson(v) = withCtor((tag, wrap) -> match v {
+        VObj(fs) -> match lookupJsonField(fs, tag) {
+            Some(inner) -> match fromJson(inner) {
+                Ok(x) -> Ok(wrap(x)),
+                Err(e) -> Err(prependJsonPath(tag, e)),
+            },
+            None -> Err(makeErr("$." + tag, "missing variant " + tag)),
+        },
+        VStr(s) ->
+            if (s == tag) {
+                match fromJson(VNull) {
+                    Ok(x) -> Ok(wrap(x)),
+                    Err(e) -> Err(prependJsonPath(tag, e)),
+                }
+            } else {
+                Err(makeErr("$", "expected variant " + tag))
+            },
+        _ -> Err(makeErr("$", "expected tagged JSON object for variant " + tag)),
+    })
+}
+
+pub instance (FromJson a, FromJson b) => FromJson (Prod a b) {
+    def fromJson(v) = {
+        let a = fromJson(v)?;
+        let b = fromJson(v)?;
+        Ok(Prod(a, b))
+    }
+}
+
+pub instance (FromJson a, FromJson b) => FromJson (Sum a b) {
+    def fromJson(v) = match fromJson(v) {
+        Ok(a) -> Ok(InL(a)),
+        Err(_) -> match fromJson(v) {
+            Ok(b) -> Ok(InR(b)),
+            Err(e) -> Err(e),
+        },
+    }
+}
+
+pub instance ToJson Unit {
+    def toJson(_) = VNull
+}
+
+pub instance ToJson Bool {
+    def toJson(b) = VBool(b)
+}
+
+pub instance ToJson Int {
+    def toJson(n) = VInt(intToI64(n))
+}
+
+pub instance ToJson Int64 {
+    def toJson(n) = VInt(n)
+}
+
+pub instance ToJson Float {
+    def toJson(f) = VFloat(f)
+}
+
+pub instance ToJson String {
+    def toJson(s) = VStr(s)
+}
+
+pub instance ToJson Value {
+    def toJson(v) = v
+}
+
+pub instance (ToJson a) => ToJson (Option a) {
+    def toJson(opt) = match opt {
+        None -> VNull,
+        Some(v) -> toJson(v),
+    }
+}
+
+pub instance (ToJson a) => ToJson (List a) {
+    def toJson(xs) = {
+        let cur = cell xs;
+        let out: Cell (List Value) = cell Nil;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(x, rest) -> {
+                    cur <- rest;
+                    out <- Cons(toJson(x), @out)
+                },
+            }
+        };
+        VArr(listRev(@out))
+    }
+}
+
+pub instance (KnownLabel l, ToJson a) => ToJson (Field l a) {
+    def toJson(f) = match f {
+        Field(v) -> VObj([(fieldName(f), toJson(v))]),
+    }
+}
+
+pub instance (KnownLabel l, ToJson a) => ToJson (Ctor l a) {
+    def toJson(c) = match c {
+        Ctor(v) -> VObj([(ctorName(c), toJson(v))]),
+    }
+}
+
+pub instance (ToJson a, ToJson b) => ToJson (Prod a b) {
+    def toJson(Prod(a, b)) = match (toJson(a), toJson(b)) {
+        (VObj(fa), VObj(fb)) -> VObj(listAppend(fa, fb)),
+        _ -> VNull,
+    }
+}
+
+pub instance (ToJson a, ToJson b) => ToJson (Sum a b) {
+    def toJson(s) = match s {
+        InL(a) -> toJson(a),
+        InR(b) -> toJson(b),
+    }
+}
+
+/// Parse a raw JSON string into any type implementing `FromJson` via `geisha-lang/json.gsa`.
+pub def (FromJson a) => parseJsonAs(raw: String): Result a DecodeErr =
+    match jsonParse(raw) {
+        Err(msg) -> Err(makeErr("$", "invalid JSON syntax: " + msg)),
+        Ok(val) -> fromJson(val),
+    }
+
+/// Serialize any type implementing `ToJson` into compact RFC 8259 JSON text via `geisha-lang/json.gsa`.
+pub def (ToJson a) => encodeJsonString(val: a): String = jsonStringify(toJson(val))
+
+/// Serialize any type implementing `ToJson` into indented JSON text via `geisha-lang/json.gsa`.
+pub def (ToJson a) => encodeJsonPretty(val: a): String = jsonStringifyPretty(toJson(val))
+
+// ============================================================================
+// 3. Query String Parsing & Zero-Keyword Generic `FromQuery`
+// ============================================================================
+
+/// Parse an HTTP query string (`a=1&b=hello+world`) into decoded `(key, value)` pairs.
+pub def parseQueryPairs(rawQuery: String): Result (List (String, String)) ApiError = {
+    let n = strLen(rawQuery);
+    if (n == 0) {
+        Ok(Nil)
+    } else {
+        let i = cell 0;
+        let out: Cell (List (String, String)) = cell Nil;
+        let err: Cell (Option ApiError) = cell None;
+        while (@i < n && match @err { None -> true, Some(_) -> false }) {
+            let start = @i;
+            let amp = cell start;
+            while (@amp < n && strByteAt(rawQuery, @amp) != 38) {
+                amp <- @amp + 1
+            };
+            let endIdx = @amp;
+            if (endIdx > start) {
+                let eqPos = cell start;
+                while (@eqPos < endIdx && strByteAt(rawQuery, @eqPos) != 61) {
+                    eqPos <- @eqPos + 1
+                };
+                let rawK = strSlice(rawQuery, start, @eqPos);
+                let rawV = if (@eqPos < endIdx) strSlice(rawQuery, @eqPos + 1, endIdx) else "";
+                match (formDecode(rawK), formDecode(rawV)) {
+                    (Ok(k), Ok(v)) -> out <- Cons((k, v), @out),
+                    (Err(e), _) -> err <- Some(BadRequest("invalid query key: " + e)),
+                    (_, Err(e)) -> err <- Some(BadRequest("invalid query value: " + e)),
+                }
+            } else ();
+            i <- if (endIdx < n) endIdx + 1 else n
+        };
+        match @err {
+            Some(e) -> Err(e),
+            None -> Ok(listRev(@out)),
+        }
+    }
+}
+
+def lookupQueryParam(pairs: List (String, String), key: String): Option String = match pairs {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else lookupQueryParam(rest, key),
+}
+
+/// Typed query parameter decoding concept (`data SearchQuery : FromQuery { ... }`).
+pub concept FromQuery a {
+    fromQuery: List (String, String) -> Result a ApiError
+}
+
+/// Single scalar query value parser used by `FromQuery (Field l a)`.
+pub concept FromQueryVal a {
+    fromQueryVal: Option String -> Result a ApiError
+}
+
+pub instance FromQueryVal String {
+    def fromQueryVal(opt) = match opt {
+        Some(s) -> Ok(s),
+        None -> Err(BadRequest("missing required query parameter")),
+    }
+}
+
+pub instance FromQueryVal Int {
+    def fromQueryVal(opt) = match opt {
+        Some(s) -> match parseInt(s) {
+            Ok(n) -> Ok(n),
+            Err(_) -> Err(BadRequest("invalid integer query parameter: " + s)),
+        },
+        None -> Err(BadRequest("missing required integer query parameter")),
+    }
+}
+
+pub instance FromQueryVal Int64 {
+    def fromQueryVal(opt) = match opt {
+        Some(s) -> match parseInt64(s) {
+            Ok(n) -> Ok(n),
+            Err(_) -> Err(BadRequest("invalid int64 query parameter: " + s)),
+        },
+        None -> Err(BadRequest("missing required int64 query parameter")),
+    }
+}
+
+pub instance FromQueryVal Bool {
+    def fromQueryVal(opt) = match opt {
+        Some(s) -> {
+            let ls = asciiLower(s);
+            if (ls == "true" || ls == "1") Ok(true)
+            else if (ls == "false" || ls == "0") Ok(false)
+            else Err(BadRequest("invalid boolean query parameter: " + s))
+        },
+        None -> Err(BadRequest("missing required boolean query parameter")),
+    }
+}
+
+pub instance (FromQueryVal a) => FromQueryVal (Option a) {
+    def fromQueryVal(opt) = match opt {
+        None -> Ok(None),
+        Some(s) ->
+            if (strLen(s) == 0) Ok(None)
+            else match fromQueryVal(Some(s)) {
+                Ok(v) -> Ok(Some(v)),
+                Err(e) -> Err(e),
+            },
+    }
+}
+
+pub instance FromQuery Unit {
+    def fromQuery(_) = Ok(Unit)
+}
+
+pub instance FromQuery (List (String, String)) {
+    def fromQuery(pairs) = Ok(pairs)
+}
+
+pub instance (KnownLabel l, FromQueryVal a) => FromQuery (Field l a) {
+    def fromQuery(pairs) = withField((key, wrap) -> match fromQueryVal(lookupQueryParam(pairs, key)) {
+        Ok(v) -> Ok(wrap(v)),
+        Err(BadRequest(m)) -> Err(BadRequest("query." + key + ": " + m)),
+        Err(e) -> Err(e),
+    })
+}
+
+pub instance (FromQuery a, FromQuery b) => FromQuery (Prod a b) {
+    def fromQuery(pairs) = {
+        let a = fromQuery(pairs)?;
+        let b = fromQuery(pairs)?;
+        Ok(Prod(a, b))
+    }
+}
+
+// ============================================================================
+// 4. Five Orthogonal Open Concepts & Extractors
+// ============================================================================
+
+/// Single path-parameter parser (`String`, `Int`, `Int64`, `Bool`).
+pub concept FromParam a {
+    fromParam: String -> Result a ApiError
+}
+
+pub instance FromParam String {
+    def fromParam(raw) = match percentDecode(raw) {
+        Ok(s) -> Ok(s),
+        Err(e) -> Err(BadRequest("invalid path parameter: " + e)),
+    }
+}
+
+pub instance FromParam Int {
+    def fromParam(raw) = match parseInt(raw) {
+        Ok(n) -> Ok(n),
+        Err(_) -> Err(BadRequest("invalid integer path parameter: " + raw)),
+    }
+}
+
+pub instance FromParam Int64 {
+    def fromParam(raw) = match parseInt64(raw) {
+        Ok(n) -> Ok(n),
+        Err(_) -> Err(BadRequest("invalid int64 path parameter: " + raw)),
+    }
+}
+
+pub instance FromParam Bool {
+    def fromParam(raw) = {
+        let ls = asciiLower(raw);
+        if (ls == "true" || ls == "1") Ok(true)
+        else if (ls == "false" || ls == "0") Ok(false)
+        else Err(BadRequest("invalid boolean path parameter: " + raw))
+    }
+}
+
+/// Multi-arity path parameter tuple extractor (supports `Path Int`, `Path (Int, String)`, etc.).
+pub concept FromPathParams a {
+    fromPathParams: List (String, String) -> Result a ApiError
+}
+
+pub instance FromPathParams String {
+    def fromPathParams(ps) = match ps {
+        Cons((_, raw), _) -> fromParam(raw),
+        Nil -> Err(BadRequest("missing path parameter")),
+    }
+}
+
+pub instance FromPathParams Int {
+    def fromPathParams(ps) = match ps {
+        Cons((_, raw), _) -> fromParam(raw),
+        Nil -> Err(BadRequest("missing integer path parameter")),
+    }
+}
+
+pub instance FromPathParams Int64 {
+    def fromPathParams(ps) = match ps {
+        Cons((_, raw), _) -> fromParam(raw),
+        Nil -> Err(BadRequest("missing int64 path parameter")),
+    }
+}
+
+pub instance FromPathParams Bool {
+    def fromPathParams(ps) = match ps {
+        Cons((_, raw), _) -> fromParam(raw),
+        Nil -> Err(BadRequest("missing boolean path parameter")),
+    }
+}
+
+pub instance FromPathParams (List (String, String)) {
+    def fromPathParams(ps) = Ok(ps)
+}
+
+pub instance (FromParam a, FromParam b) => FromPathParams (a, b) {
+    def fromPathParams(ps) = match ps {
+        Cons((_, r1), Cons((_, r2), _)) -> {
+            let v1 = fromParam(r1)?;
+            let v2 = fromParam(r2)?;
+            Ok((v1, v2))
+        },
+        _ -> Err(BadRequest("expected 2 path parameters")),
+    }
+}
+
+pub instance (FromParam a, FromParam b, FromParam c) => FromPathParams (a, b, c) {
+    def fromPathParams(ps) = match ps {
+        Cons((_, r1), Cons((_, r2), Cons((_, r3), _))) -> {
+            let v1 = fromParam(r1)?;
+            let v2 = fromParam(r2)?;
+            let v3 = fromParam(r3)?;
+            Ok((v1, v2, v3))
+        },
+        _ -> Err(BadRequest("expected 3 path parameters")),
+    }
+}
+
+// --- Extractor Wrapper Newtypes (single-constructor, irrefutable destructuring!) ---
+
+/// Path parameter extractor (`Path(uid): Path Int` or `Path((a, b)): Path (Int, String)`).
+pub data Path a (a)
+
+/// Query parameter extractor (`Query(q): Query MyQuery` or `Query(pairs): Query (List (String, String))`).
+pub data Query a (a)
+
+/// Request headers extractor (`Header(hdrs): Header`).
+pub data Header(Headers)
+
+/// Bearer authentication token extractor (`Bearer(tok): Bearer`), parsed from `Authorization: Bearer <tok>`.
+pub data Bearer(String)
+
+/// Shared immutable application state extractor (`State(app): State AppState`).
+pub data State s (s)
+
+/// Optional non-body extractor wrapper (`Opt(maybeTok): Opt Bearer`).
+pub data Opt a (Option a)
+
+/// JSON request/response wrapper (`Json(body): Json CreateUserReq` / `Json(resp)`).
+pub data Json a (a)
+
+/// UTF-8 plain text body extractor (`Text(s): Text`).
+pub data Text(String)
+
+/// Binary-safe raw body extractor (`Bytes(bs): Bytes`).
+pub data Bytes(ImmArray Int)
+
+/// Convert a UTF-8 `String` into an `ImmArray Int` of unsigned bytes (`0..255`).
+pub def stringToImmBytes(s: String): ImmArray Int = {
+    let n = strLen(s);
+    let arr = arrayNew(n, 0);
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, strByteAt(s, @i) & 255);
+        i <- @i + 1
+    };
+    arrayFreeze(arr)
+}
+
+/// Convert an `ImmArray Int` of bytes (`0..255`) into a `String`.
+pub def immBytesToString(bs: ImmArray Int): String = {
+    let n = immArrayLen(bs);
+    let out = bufNew();
+    let i = cell 0;
+    while (@i < n) {
+        bufPushByte(out, immArrayGet(bs, @i) & 255);
+        i <- @i + 1
+    };
+    bufToString(out)
+}
+
+// --- Concept 1A & 1B: FromRequestParts (non-body) & FromRequest (body-consuming) ---
+
+/// Extractor that reads only non-body request metadata (`RequestParts`) and shared state `s`.
+/// Allowed in any parameter position of a `WebHandler`.
+pub concept FromRequestParts s a {
+    fromRequestParts: (RequestParts, s) -> Result a ApiError
+}
+
+/// Extractor that may consume the request body (`Request`).
+///
+/// Only the **final** parameter of a `WebHandler` uses `FromRequest`; all preceding
+/// parameters require `FromRequestParts`. Body-consuming extractors (`Json a`, `Text`,
+/// `Bytes`, `Request`) implement ONLY `FromRequest`, enforcing at compile time that
+/// every handler consumes the body at most once.
+pub concept FromRequest s a {
+    fromRequest: (Request, s) -> Result a ApiError
+}
+
+pub instance FromRequestParts s RequestParts {
+    def fromRequestParts(parts: RequestParts, _) = Ok(parts)
+}
+
+pub instance FromRequest s RequestParts {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+pub instance (FromPathParams a) => FromRequestParts s (Path a) {
+    def fromRequestParts(parts: RequestParts, _) = match fromPathParams(parts.pathParams) {
+        Ok(v) -> Ok(Path(v)),
+        Err(e) -> Err(e),
+    }
+}
+
+pub instance (FromPathParams a) => FromRequest s (Path a) {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+pub instance (FromQuery a) => FromRequestParts s (Query a) {
+    def fromRequestParts(parts: RequestParts, _) = {
+        let pairs = parseQueryPairs(parts.rawQuery)?;
+        let val = fromQuery(pairs)?;
+        Ok(Query(val))
+    }
+}
+
+pub instance (FromQuery a) => FromRequest s (Query a) {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+pub instance FromRequestParts s Header {
+    def fromRequestParts(parts: RequestParts, _) = Ok(Header(parts.headers))
+}
+
+pub instance FromRequest s Header {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+pub instance FromRequestParts s Bearer {
+    def fromRequestParts(parts: RequestParts, _) = match headersGet(parts.headers, "authorization") {
+        None -> Err(Unauthorized("missing Authorization header")),
+        Some(raw) -> {
+            let trimmed = trimOws(raw);
+            if (strLen(trimmed) > 7 && asciiLower(strSlice(trimmed, 0, 7)) == "bearer ") {
+                let tok = trimOws(strSlice(trimmed, 7, strLen(trimmed)));
+                if (strLen(tok) > 0) Ok(Bearer(tok))
+                else Err(Unauthorized("empty Bearer token"))
+            } else {
+                Err(Unauthorized("expected Authorization: Bearer <token>"))
+            }
+        },
+    }
+}
+
+pub instance FromRequest s Bearer {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+pub instance FromRequestParts s (State s) {
+    def fromRequestParts(_, st) = Ok(State(st))
+}
+
+pub instance FromRequest s (State s) {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+pub instance (FromRequestParts s a) => FromRequestParts s (Opt a) {
+    def fromRequestParts(parts: RequestParts, st) = match fromRequestParts(parts, st) {
+        Ok(v) -> Ok(Opt(Some(v))),
+        Err(_) -> Ok(Opt(None)),
+    }
+}
+
+pub instance (FromRequestParts s a) => FromRequest s (Opt a) {
+    def fromRequest(req: Request, st) = fromRequestParts(req.parts, st)
+}
+
+// Body-consuming extractors: ONLY FromRequest (NEVER FromRequestParts!)
+
+pub instance FromRequest s Request {
+    def fromRequest(req: Request, _) = Ok(req)
+}
+
+pub instance FromRequest s Text {
+    def fromRequest(req: Request, _) = match req.bodyBytes {
+        Some(bs) -> Ok(Text(immBytesToString(bs))),
+        None -> Ok(Text(req.body)),
+    }
+}
+
+pub instance FromRequest s Bytes {
+    def fromRequest(req: Request, _) = match req.bodyBytes {
+        Some(bs) -> Ok(Bytes(bs)),
+        None -> Ok(Bytes(stringToImmBytes(req.body))),
+    }
+}
+
+pub instance (FromJson a) => FromRequest s (Json a) {
+    def fromRequest(req: Request, _) = {
+        let raw = match req.bodyBytes {
+            Some(bs) -> immBytesToString(bs),
+            None -> req.body,
+        };
+        match jsonParse(raw) {
+            Err(msg) -> Err(BadRequest("invalid JSON body: " + msg)),
+            Ok(val) -> match fromJson(val) {
+                Ok(parsed) -> Ok(Json(parsed)),
+                Err(de) -> Err(Unprocessable(formatErr(de))),
+            },
+        }
+    }
+}
+
+// --- Concept 3: IntoResponse ---
+
+/// Convert a handler return value into an HTTP `Response`.
+pub concept IntoResponse r {
+    intoResponse: r -> Response
+}
+
+pub instance IntoResponse Response {
+    def intoResponse(resp) = resp
+}
+
+pub instance IntoResponse String {
+    def intoResponse(s) = responseText(200, s)
+}
+
+pub instance IntoResponse Bytes {
+    def intoResponse(Bytes(bs)) = responseBytes(200, "application/octet-stream", bs)
+}
+
+pub instance (ToJson a) => IntoResponse (Json a) {
+    def intoResponse(Json(val)) = responseJsonRaw(200, encodeJsonString(val))
+}
+
+pub instance IntoResponse ApiError {
+    def intoResponse(err) = {
+        let status = apiErrorStatus(err);
+        let msg = apiErrorMessage(err);
+        let payload = VObj([("error", VStr(msg)), ("status", VInt(intToI64(status)))]);
+        responseJsonRaw(status, jsonStringify(payload))
+    }
+}
+
+pub instance (IntoResponse a) => IntoResponse (Int, a) {
+    def intoResponse((status, inner)) = responseWithStatus(intoResponse(inner), status)
+}
+
+pub instance (IntoResponse a, IntoResponse e) => IntoResponse (Result a e) {
+    def intoResponse(res) = match res {
+        Ok(v) -> intoResponse(v),
+        Err(e) -> intoResponse(e),
+    }
+}
+
+// --- Concept 2: WebHandler (0..6 parameter function instances) ---
+
+/// Typed HTTP handler concept supporting 0 to 6 parameters.
+///
+/// The first `N - 1` parameters must implement `FromRequestParts s` (non-body) and
+/// the final parameter implements `FromRequest s` (body-consuming or non-body).
+pub concept WebHandler h s {
+    callHandler: (h, Request, s) -> Response
+}
+
+pub instance (IntoResponse r) => WebHandler (() -> r) s {
+    def callHandler(f, _, _) = intoResponse(f())
+}
+
+pub instance (FromRequest s a, IntoResponse r) => WebHandler ((a) -> r) s {
+    def callHandler(f, req, st) = match fromRequest(req, st) {
+        Ok(a) -> intoResponse(f(a)),
+        Err(e) -> intoResponse(e),
+    }
+}
+
+pub instance (FromRequestParts s a, FromRequest s b, IntoResponse r) => WebHandler ((a, b) -> r) s {
+    def callHandler(f, req: Request, st) = match fromRequestParts(req.parts, st) {
+        Ok(a) -> match fromRequest(req, st) {
+            Ok(b) -> intoResponse(f(a, b)),
+            Err(e) -> intoResponse(e),
+        },
+        Err(e) -> intoResponse(e),
+    }
+}
+
+pub instance (
+    FromRequestParts s a,
+    FromRequestParts s b,
+    FromRequest s c,
+    IntoResponse r,
+) => WebHandler((a, b, c) -> r) s {
+    def callHandler(f, req: Request, st) = match fromRequestParts(req.parts, st) {
+        Ok(a) -> match fromRequestParts(req.parts, st) {
+            Ok(b) -> match fromRequest(req, st) {
+                Ok(c) -> intoResponse(f(a, b, c)),
+                Err(e) -> intoResponse(e),
+            },
+            Err(e) -> intoResponse(e),
+        },
+        Err(e) -> intoResponse(e),
+    }
+}
+
+pub instance (
+    FromRequestParts s a,
+    FromRequestParts s b,
+    FromRequestParts s c,
+    FromRequest s d,
+    IntoResponse r,
+) => WebHandler((a, b, c, d) -> r) s {
+    def callHandler(f, req: Request, st) = match fromRequestParts(req.parts, st) {
+        Ok(a) -> match fromRequestParts(req.parts, st) {
+            Ok(b) -> match fromRequestParts(req.parts, st) {
+                Ok(c) -> match fromRequest(req, st) {
+                    Ok(d) -> intoResponse(f(a, b, c, d)),
+                    Err(e) -> intoResponse(e),
+                },
+                Err(e) -> intoResponse(e),
+            },
+            Err(e) -> intoResponse(e),
+        },
+        Err(e) -> intoResponse(e),
+    }
+}
+
+pub instance (
+    FromRequestParts s a,
+    FromRequestParts s b,
+    FromRequestParts s c,
+    FromRequestParts s d,
+    FromRequest s e,
+    IntoResponse r,
+) => WebHandler((a, b, c, d, e) -> r) s {
+    def callHandler(f, req: Request, st) = match fromRequestParts(req.parts, st) {
+        Ok(a) -> match fromRequestParts(req.parts, st) {
+            Ok(b) -> match fromRequestParts(req.parts, st) {
+                Ok(c) -> match fromRequestParts(req.parts, st) {
+                    Ok(d) -> match fromRequest(req, st) {
+                        Ok(e) -> intoResponse(f(a, b, c, d, e)),
+                        Err(err) -> intoResponse(err),
+                    },
+                    Err(err) -> intoResponse(err),
+                },
+                Err(err) -> intoResponse(err),
+            },
+            Err(err) -> intoResponse(err),
+        },
+        Err(err) -> intoResponse(err),
+    }
+}
+
+pub instance (
+    FromRequestParts s a,
+    FromRequestParts s b,
+    FromRequestParts s c,
+    FromRequestParts s d,
+    FromRequestParts s e,
+    FromRequest s f,
+    IntoResponse r,
+) => WebHandler((a, b, c, d, e, f) -> r) s {
+    def callHandler(fn, req: Request, st) = match fromRequestParts(req.parts, st) {
+        Ok(a) -> match fromRequestParts(req.parts, st) {
+            Ok(b) -> match fromRequestParts(req.parts, st) {
+                Ok(c) -> match fromRequestParts(req.parts, st) {
+                    Ok(d) -> match fromRequestParts(req.parts, st) {
+                        Ok(e) -> match fromRequest(req, st) {
+                            Ok(fv) -> intoResponse(fn(a, b, c, d, e, fv)),
+                            Err(err) -> intoResponse(err),
+                        },
+                        Err(err) -> intoResponse(err),
+                    },
+                    Err(err) -> intoResponse(err),
+                },
+                Err(err) -> intoResponse(err),
+            },
+            Err(err) -> intoResponse(err),
+        },
+        Err(err) -> intoResponse(err),
+    }
+}
+
+// --- Concept 4: Layer (Static-Dispatch Onion Middleware) ---
+
+/// Static-dispatch middleware layer transforming a handler `(Request, s) -> Response`.
+///
+/// Heterogeneous tuples `(l1, l2)` compose statically with zero `dyn` boxing:
+/// `l1` runs outermost (request enters `l1` first, response exits `l1` last).
+pub concept Layer l s {
+    applyLayer: (l, (Request, s) -> Response) -> ((Request, s) -> Response)
+}
+
+/// No-op identity middleware layer.
+pub data IdentityLayer { IdentityLayer }
+
+pub instance Layer IdentityLayer s {
+    def applyLayer(_, next) = next
+}
+
+pub instance (Layer l1 s, Layer l2 s) => Layer (l1, l2) s {
+    def applyLayer((l1, l2), next) = applyLayer(l1, applyLayer(l2, next))
+}
+
+// --- Concept 5: Service (FunDep Unified Request/Response Service) ---
+
+/// Unified request-response service abstraction (implemented by frozen `Router s`
+/// and consumed by `web.test.TestClient`, `web.worker`, and `web.server`).
+pub concept Service svc req resp | svc -> req resp {
+    call: (svc, req) -> resp
+}
+
+// ============================================================================
+// 5. Declarative Route Tree & Immutable `Send` Radix Trie Router
+// ============================================================================
+
+/// Declarative routing tree ADT constructed with `get`/`post`/`scope`/`with`/`mount`/`fallback`.
+pub data Route s {
+    RouteEndpoint {
+        method: Method,
+        path: String,
+        handler: (Request, s) -> Response,
+    },
+    RouteScope {
+        prefix: String,
+        children: List (Route s),
+    },
+    RouteLayer {
+        wrap: ((Request, s) -> Response) -> ((Request, s) -> Response),
+        children: List (Route s),
+    },
+    RouteFallback {
+        handler: (Request, s) -> Response,
+    },
+}
+
+/// Bind any `WebHandler h s` to an explicit HTTP `method` and `path`.
+pub def (WebHandler h s) => route(method: Method, path: String, h: h): Route s =
+    RouteEndpoint {
+        method: method,
+        path: path,
+        handler: (req, st) -> callHandler(h, req, st),
+    }
+
+/// Register a `GET` route handler.
+pub def (WebHandler h s) => get(path: String, h: h): Route s = route(Get, path, h)
+
+/// Register a `POST` route handler.
+pub def (WebHandler h s) => post(path: String, h: h): Route s = route(Post, path, h)
+
+/// Register a `PUT` route handler.
+pub def (WebHandler h s) => put(path: String, h: h): Route s = route(Put, path, h)
+
+/// Register a `PATCH` route handler.
+pub def (WebHandler h s) => patch(path: String, h: h): Route s = route(Patch, path, h)
+
+/// Register a `DELETE` route handler.
+pub def (WebHandler h s) => delete(path: String, h: h): Route s = route(Delete, path, h)
+
+/// Register a `HEAD` route handler.
+pub def (WebHandler h s) => head(path: String, h: h): Route s = route(Head, path, h)
+
+/// Register an `OPTIONS` route handler.
+pub def (WebHandler h s) => options(path: String, h: h): Route s = route(Options, path, h)
+
+/// Group child routes under a shared URL path `prefix` (e.g. `scope("/api/v1", [...])`).
+pub def scope(prefix: String, children: List (Route s)): Route s =
+    RouteScope { prefix: prefix, children: children }
+
+/// Apply a static-dispatch `Layer l s` (including heterogeneous tuples `(l1, l2)`) to a list of routes.
+pub def (Layer l s) => with(layer: l, children: List (Route s)): Route s =
+    RouteLayer {
+        wrap: next -> applyLayer(layer, next),
+        children: children,
+    }
+
+/// Apply a static-dispatch `Layer l s` to a single route.
+pub def (Layer l s) => withOne(layer: l, child: Route s): Route s =
+    with(layer, [child])
+
+/// Register a fallback handler invoked when no route matches (replacing the default 404).
+pub def (WebHandler h s) => fallback(h: h): Route s =
+    RouteFallback { handler: (req, st) -> callHandler(h, req, st) }
+
+def liftRoute(project: (s) -> sub, r: Route sub): Route s = match r {
+    RouteEndpoint { method, path, handler } -> RouteEndpoint {
+        method: method,
+        path: path,
+        handler: (req, st) -> handler(req, project(st)),
+    },
+    RouteScope { prefix, children } -> RouteScope {
+        prefix: prefix,
+        children: liftRoutes(project, children),
+    },
+    RouteLayer { wrap, children } -> {
+        let flat = liftRoutesWithWrap(project, wrap, children);
+        RouteScope { prefix: "", children: flat }
+    },
+    RouteFallback { handler } -> RouteFallback {
+        handler: (req, st) -> handler(req, project(st)),
+    },
+}
+
+def liftRoutes(project: (s) -> sub, rs: List (Route sub)): List (Route s) = match rs {
+    Nil -> Nil,
+    Cons(r, rest) -> Cons(liftRoute(project, r), liftRoutes(project, rest)),
+}
+
+def liftRouteWithWrap(
+    project: (s) -> sub,
+    wrap: ((Request, sub) -> Response) -> ((Request, sub) -> Response),
+    r: Route sub,
+): Route s = match r {
+    RouteEndpoint { method, path, handler } -> {
+        let wrapped = wrap(handler);
+        RouteEndpoint {
+            method: method,
+            path: path,
+            handler: (req, st) -> wrapped(req, project(st)),
+        }
+    },
+    RouteScope { prefix, children } -> RouteScope {
+        prefix: prefix,
+        children: liftRoutesWithWrap(project, wrap, children),
+    },
+    RouteLayer { wrap: innerWrap, children } -> RouteScope {
+        prefix: "",
+        children: liftRoutesWithWrap(project, next -> wrap(innerWrap(next)), children),
+    },
+    RouteFallback { handler } -> {
+        let wrapped = wrap(handler);
+        RouteFallback {
+            handler: (req, st) -> wrapped(req, project(st)),
+        }
+    },
+}
+
+def liftRoutesWithWrap(
+    project: (s) -> sub,
+    wrap: ((Request, sub) -> Response) -> ((Request, sub) -> Response),
+    rs: List (Route sub),
+): List (Route s) = match rs {
+    Nil -> Nil,
+    Cons(r, rest) -> Cons(liftRouteWithWrap(project, wrap, r), liftRoutesWithWrap(project, wrap, rest)),
+}
+
+/// Mount sub-routes operating on projected state `sub` under `prefix`.
+pub def mount(prefix: String, project: (s) -> sub, children: List (Route sub)): Route s =
+    RouteScope {
+        prefix: prefix,
+        children: liftRoutes(project, children),
+    }
+
+// --- Immutable Radix Trie Internals ---
+
+data MethodEntry s {
+    MethodEntry { method: Method, handler: (Request, s) -> Response }
+}
+
+data RadixNode s {
+    RadixNode {
+        staticChildren: List (String, RadixNode s),
+        paramName: Option String,
+        paramChild: Option (RadixNode s),
+        wildcardName: Option String,
+        wildcardHandlers: List (MethodEntry s),
+        handlers: List (MethodEntry s),
+    }
+}
+
+def emptyRadixNode(): RadixNode s = RadixNode {
+    staticChildren: Nil,
+    paramName: None,
+    paramChild: None,
+    wildcardName: None,
+    wildcardHandlers: Nil,
+    handlers: Nil,
+}
+
+def methodEntryExists(entries: List (MethodEntry s), m: Method): Bool = match entries {
+    Nil -> false,
+    Cons(MethodEntry { method, handler: _ }, rest) ->
+        if (method == m) true else methodEntryExists(rest, m),
+}
+
+def findMethodHandler(entries: List (MethodEntry s), m: Method): Option ((Request, s) -> Response) = match entries {
+    Nil -> None,
+    Cons(MethodEntry { method, handler }, rest) ->
+        if (method == m) Some(handler) else findMethodHandler(rest, m),
+}
+
+def collectAllowHeader(entries: List (MethodEntry s)): String = {
+    let cur = cell entries;
+    let names: Cell (List String) = cell Nil;
+    let hasGet = cell false;
+    let hasHead = cell false;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(MethodEntry { method, handler: _ }, rest) -> {
+                cur <- rest;
+                if (method == Get) { hasGet <- true } else ();
+                if (method == Head) { hasHead <- true } else ();
+                names <- Cons(methodToString(method), @names)
+            },
+        }
+    };
+    let finalNames = if (@hasGet && !@hasHead) Cons("HEAD", @names) else @names;
+    strJoin(listRev(finalNames), ", ")
+}
+
+def insertStaticChild(
+    children: List (String, RadixNode s),
+    seg: String,
+    restSegs: List String,
+    m: Method,
+    h: (Request, s) -> Response,
+    fullPath: String,
+): Result (List (String, RadixNode s)) String = match children {
+    Nil -> {
+        let child = insertSegments(emptyRadixNode(), restSegs, m, h, fullPath)?;
+        Ok([(seg, child)])
+    },
+    Cons((k, existing), tail) ->
+        if (k == seg) {
+            let updated = insertSegments(existing, restSegs, m, h, fullPath)?;
+            Ok(Cons((k, updated), tail))
+        } else {
+            let newTail = insertStaticChild(tail, seg, restSegs, m, h, fullPath)?;
+            Ok(Cons((k, existing), newTail))
+        },
+}
+
+def insertSegments(
+    node: RadixNode s,
+    segs: List String,
+    m: Method,
+    h: (Request, s) -> Response,
+    fullPath: String,
+): Result (RadixNode s) String = match segs {
+    Nil ->
+        if (methodEntryExists(node.handlers, m)) {
+            Err("duplicate route for " + methodToString(m) + " " + fullPath)
+        } else {
+            Ok(RadixNode {
+                staticChildren: node.staticChildren,
+                paramName: node.paramName,
+                paramChild: node.paramChild,
+                wildcardName: node.wildcardName,
+                wildcardHandlers: node.wildcardHandlers,
+                handlers: listAppend(node.handlers, [MethodEntry { method: m, handler: h }]),
+            })
+        },
+    Cons(seg, rest) ->
+        if (strStartsWith(seg, "*")) {
+            let wName = strSlice(seg, 1, strLen(seg));
+            if (strLen(wName) == 0) {
+                Err("wildcard segment must have a name (e.g. *path) in " + fullPath)
+            } else if (match rest { Nil -> false, Cons(_, _) -> true }) {
+                Err("wildcard segment '*" + wName + "' must be the final segment in " + fullPath)
+            } else {
+                match node.wildcardName {
+                    Some(prev) if (prev != wName) ->
+                        Err("conflicting wildcard names '*" + prev + "' vs '*" + wName + "' in " + fullPath),
+                    _ ->
+                        if (methodEntryExists(node.wildcardHandlers, m)) {
+                            Err("duplicate wildcard route for " + methodToString(m) + " " + fullPath)
+                        } else {
+                            Ok(RadixNode {
+                                staticChildren: node.staticChildren,
+                                paramName: node.paramName,
+                                paramChild: node.paramChild,
+                                wildcardName: Some(wName),
+                                wildcardHandlers: listAppend(
+                                    node.wildcardHandlers,
+                                    [MethodEntry { method: m, handler: h }],
+                                ),
+                                handlers: node.handlers,
+                            })
+                        },
+                }
+            }
+        } else if (strStartsWith(seg, ":")) {
+            let pName = strSlice(seg, 1, strLen(seg));
+            if (strLen(pName) == 0) {
+                Err("param segment must have a name (e.g. :id) in " + fullPath)
+            } else {
+                match node.paramName {
+                    Some(prev) if (prev != pName) ->
+                        Err("conflicting param names ':" + prev + "' vs ':" + pName + "' in " + fullPath),
+                    _ -> {
+                        let baseChild = match node.paramChild {
+                            Some(c) -> c,
+                            None -> emptyRadixNode(),
+                        };
+                        let updatedChild = insertSegments(baseChild, rest, m, h, fullPath)?;
+                        Ok(RadixNode {
+                            staticChildren: node.staticChildren,
+                            paramName: Some(pName),
+                            paramChild: Some(updatedChild),
+                            wildcardName: node.wildcardName,
+                            wildcardHandlers: node.wildcardHandlers,
+                            handlers: node.handlers,
+                        })
+                    },
+                }
+            }
+        } else {
+            let newStatics = insertStaticChild(node.staticChildren, seg, rest, m, h, fullPath)?;
+            Ok(RadixNode {
+                staticChildren: newStatics,
+                paramName: node.paramName,
+                paramChild: node.paramChild,
+                wildcardName: node.wildcardName,
+                wildcardHandlers: node.wildcardHandlers,
+                handlers: node.handlers,
+            })
+        },
+}
+
+data MatchHit s {
+    MatchHit {
+        entries: List (MethodEntry s),
+        paramsRev: List (String, String),
+    }
+}
+
+def lookupStaticChild(children: List (String, RadixNode s), seg: String): Option (RadixNode s) = match children {
+    Nil -> None,
+    Cons((k, n), rest) -> if (k == seg) Some(n) else lookupStaticChild(rest, seg),
+}
+
+def matchRadixNode(
+    node: RadixNode s,
+    segs: List String,
+    paramsRev: List (String, String),
+): Option (MatchHit s) = match segs {
+    Nil ->
+        match node.handlers {
+            Cons(_, _) -> Some(MatchHit { entries: node.handlers, paramsRev: paramsRev }),
+            Nil -> match (node.wildcardName, node.wildcardHandlers) {
+                (Some(wName), Cons(_, _)) -> Some(MatchHit {
+                    entries: node.wildcardHandlers,
+                    paramsRev: Cons((wName, ""), paramsRev),
+                }),
+                _ -> None,
+            },
+        },
+    Cons(seg, rest) -> {
+        let staticTry = match lookupStaticChild(node.staticChildren, seg) {
+            Some(child) -> matchRadixNode(child, rest, paramsRev),
+            None -> None,
+        };
+        match staticTry {
+            Some(hit) -> Some(hit),
+            None -> {
+                let paramTry = match (node.paramName, node.paramChild) {
+                    (Some(pName), Some(pChild)) -> matchRadixNode(pChild, rest, Cons((pName, seg), paramsRev)),
+                    _ -> None,
+                };
+                match paramTry {
+                    Some(hit) -> Some(hit),
+                    None -> match (node.wildcardName, node.wildcardHandlers) {
+                        (Some(wName), Cons(_, _)) -> {
+                            let joined = strJoin(Cons(seg, rest), "/");
+                            Some(MatchHit {
+                                entries: node.wildcardHandlers,
+                                paramsRev: Cons((wName, joined), paramsRev),
+                            })
+                        },
+                        _ -> None,
+                    },
+                }
+            },
+        }
+    },
+}
+
+def formatFullPath(segs: List String): String =
+    match segs {
+        Nil -> "/",
+        _ -> "/" + strJoin(segs, "/"),
+    }
+
+data FlatRoute s {
+    FlatEndpoint {
+        method: Method,
+        segs: List String,
+        handler: (Request, s) -> Response,
+    },
+    FlatFallback {
+        handler: (Request, s) -> Response,
+    },
+}
+
+def flattenRoutes(
+    prefixSegs: List String,
+    wrap: ((Request, s) -> Response) -> ((Request, s) -> Response),
+    routes: List (Route s),
+): List (FlatRoute s) = match routes {
+    Nil -> Nil,
+    Cons(r, rest) -> {
+        let headFlat = match r {
+            RouteEndpoint { method, path, handler } -> [FlatEndpoint {
+                method: method,
+                segs: listAppend(prefixSegs, splitPathSegments(path)),
+                handler: wrap(handler),
+            }],
+            RouteScope { prefix, children } -> flattenRoutes(
+                listAppend(prefixSegs, splitPathSegments(prefix)),
+                wrap,
+                children,
+            ),
+            RouteLayer { wrap: innerWrap, children } -> flattenRoutes(
+                prefixSegs,
+                next -> wrap(innerWrap(next)),
+                children,
+            ),
+            RouteFallback { handler } -> [FlatFallback { handler: wrap(handler) }],
+        };
+        listAppend(headFlat, flattenRoutes(prefixSegs, wrap, rest))
+    },
+}
+
+/// Frozen, immutable, `Send`-safe Radix Trie HTTP router.
+///
+/// Implements `Service (Router s) Request Response` for unified dispatch across
+/// `web.test.TestClient`, `web.worker`, and `web.server`.
+pub opaque data Router s {
+    Router {
+        state: s,
+        root: RadixNode s,
+        fallbackHandler: Option((Request, s) -> Response),
+        globalWrap: Option(((Request, s) -> Response) -> ((Request, s) -> Response)),
+    }
+}
+
+/// Compile a declarative list of `Route s` into a frozen, conflict-checked Radix Trie `Router s`.
+///
+/// Rejects duplicate routes, conflicting `:param` / `*wildcard` names at the same level,
+/// and non-final wildcard segments.
+pub def buildRouter(state: s, routes: List (Route s)): Result (Router s) String = {
+    let flat = flattenRoutes(Nil, h -> h, routes);
+    let cur = cell flat;
+    let root = cell emptyRadixNode();
+    let fb: Cell (Option ((Request, s) -> Response)) = cell None;
+    let err: Cell (Option String) = cell None;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && match @err { None -> true, Some(_) -> false }) {
+        match @cur {
+            Nil -> (),
+            Cons(item, rest) -> {
+                cur <- rest;
+                match item {
+                    FlatEndpoint { method, segs, handler } -> {
+                        let fp = formatFullPath(segs);
+                        match insertSegments(@root, segs, method, handler, fp) {
+                            Ok(nextRoot) -> root <- nextRoot,
+                            Err(e) -> err <- Some(e),
+                        }
+                    },
+                    FlatFallback { handler } -> fb <- Some(handler),
+                }
+            },
+        }
+    };
+    match @err {
+        Some(e) -> Err(e),
+        None -> Ok(Router {
+            state: state,
+            root: @root,
+            fallbackHandler: @fb,
+            globalWrap: None,
+        }),
+    }
+}
+
+/// Wrap an entire frozen `Router s` (including 404/405 responses) in an outer `Layer l s`.
+pub def (Layer l s) => routerLayer(layer: l, router: Router s): Router s = match router {
+    Router { state, root, fallbackHandler, globalWrap } -> {
+        let combined = match globalWrap {
+            None -> next -> applyLayer(layer, next),
+            Some(prev) -> next -> applyLayer(layer, prev(next)),
+        };
+        Router {
+            state: state,
+            root: root,
+            fallbackHandler: fallbackHandler,
+            globalWrap: Some(combined),
+        }
+    },
+}
+
+def stripHeadBody(resp: Response): Response = {
+    let hdrs = if (headersHas(resp.headers, "content-length")) {
+        resp.headers
+    } else {
+        match resp.body {
+            BodyEmpty -> resp.headers,
+            BodyText(s) -> headersSet(resp.headers, "content-length", intToStr(strLen(s))),
+            BodyBytes(bs) -> headersSet(resp.headers, "content-length", intToStr(immArrayLen(bs))),
+            BodyFile { path: _, offset: _, length } ->
+                if (length >= intToI64(0)) headersSet(resp.headers, "content-length", i64ToStr(length))
+                else resp.headers,
+            BodyStream { nextChunk: _ } -> resp.headers,
+            BodyUpgrade { acceptKey: _, protocol: _, onUpgrade: _ } -> resp.headers,
+        }
+    };
+    Response { status: resp.status, headers: hdrs, body: BodyEmpty }
+}
+
+def dispatchCore(
+    root: RadixNode s,
+    fallbackHandler: Option ((Request, s) -> Response),
+    req: Request,
+    st: s,
+): Response = {
+    let segs = splitPathSegments(req.parts.path);
+    match matchRadixNode(root, segs, Nil) {
+        None -> match fallbackHandler {
+            Some(fb) -> fb(req, st),
+            None -> intoResponse(NotFound("route not found: " + req.parts.path)),
+        },
+        Some(MatchHit { entries, paramsRev }) -> {
+            let reqWithParams = requestWithPathParams(req, listRev(paramsRev));
+            match findMethodHandler(entries, req.parts.method) {
+                Some(h) -> h(reqWithParams, st),
+                None ->
+                    if (req.parts.method == Head) {
+                        match findMethodHandler(entries, Get) {
+                            Some(getH) -> stripHeadBody(getH(reqWithParams, st)),
+                            None -> {
+                                let allow = collectAllowHeader(entries);
+                                responseSetHeader(
+                                    intoResponse(MethodNotAllowed("method not allowed: HEAD")),
+                                    "allow",
+                                    allow,
+                                )
+                            },
+                        }
+                    } else {
+                        let allow = collectAllowHeader(entries);
+                        responseSetHeader(
+                            intoResponse(MethodNotAllowed("method not allowed: " + methodToString(req.parts.method))),
+                            "allow",
+                            allow,
+                        )
+                    },
+            }
+        },
+    }
+}
+
+/// Dispatch a `Request` through a frozen `Router s`.
+pub def routerDispatch(router: Router s, req: Request): Response = match router {
+    Router { state, root, fallbackHandler, globalWrap } -> {
+        let base: (Request, s) -> Response = (r, st) -> dispatchCore(root, fallbackHandler, r, st);
+        match globalWrap {
+            None -> base(req, state),
+            Some(wrap) -> wrap(base)(req, state),
+        }
+    },
+}
+
+pub instance Service (Router s) Request Response {
+    def call(router, req) = routerDispatch(router, req)
+}

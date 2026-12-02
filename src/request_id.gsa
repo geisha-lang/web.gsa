@@ -1,0 +1,79 @@
+/// `Send`-safe RFC 9562 UUID v7 `RequestIdLayer` powered by `geisha-lang/uuid.gsa` (`web.request_id`).
+///
+/// Separated from `web.layer` so `web.layer` remains 100% compatible with `--target wasm-gc`
+/// (currently `uuid.gsa` v0.1.0 imports `sys.time`, whose unused `sleepMs` extern is rejected
+/// by the `wasm-gc` backend). Works out-of-the-box on `native` and `js` and holds only
+/// pure `Send`-safe state (no closure fields) so it composes inside `web.server`'s multi-threaded pool.
+
+use std.rand.{Rng, fromSeed, nextInt, nextI64}
+use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
+use uuid.{v7, v7FromParts, toString as uuidToString}
+use web.core.{Layer, Request}
+use web.layer.{applyRequestIdHeader}
+
+def nextMonotonicV7(mu: MVar (Int64, Int, Rng), tsMs: Int64): String = {
+    let (lastMs, lastSeq, rng0) = mvarTake(mu);
+    let (ms, seq, rng1) = if (tsMs > lastMs) {
+        let (initSeq, r1) = nextInt(rng0, 2048);
+        (tsMs, initSeq, r1)
+    } else if (lastSeq < 4095) {
+        (lastMs, lastSeq + 1, rng0)
+    } else {
+        (lastMs + intToI64(1), 0, rng0)
+    };
+    let (randB, rng2) = nextI64(rng1);
+    mvarPut(mu, (ms, seq, rng2));
+    uuidToString(v7FromParts(ms, seq, randB))
+}
+
+/// `Send`-safe RFC 9562 UUID v7 request-id middleware backed by `uuid.gsa`.
+pub data UuidV7RequestIdLayer {
+    UuidV7Live {
+        headerName: String,
+        fallbackMu: MVar (Int64, Int, Rng),
+    },
+    UuidV7FixedClock {
+        headerName: String,
+        fixedTsMs: Int64,
+        mu: MVar (Int64, Int, Rng),
+    },
+}
+
+/// Construct a `Send`-safe, thread-safe `UuidV7RequestIdLayer` generating RFC 9562 UUID v7
+/// identifiers via `uuid.gsa`.
+pub def uuidV7RequestIdLayer(): UuidV7RequestIdLayer = UuidV7Live {
+    headerName: "x-request-id",
+    fallbackMu: mvarNew((intToI64(0), 0, fromSeed(0x5745425F5637i64))),
+}
+
+/// Construct a deterministic, `Send`-safe RFC 9562 UUID v7 `UuidV7RequestIdLayer` from an
+/// explicit PRNG `seed` and fixed timestamp `fixedTsMs` (monotonic sequence counter guarantees
+/// strictly increasing IDs for reproducible tests).
+pub def uuidV7RequestIdLayerDeterministic(seed: Int64, fixedTsMs: Int64): UuidV7RequestIdLayer =
+    UuidV7FixedClock {
+        headerName: "x-request-id",
+        fixedTsMs: fixedTsMs,
+        mu: mvarNew((intToI64(0), 0, fromSeed(seed))),
+    }
+
+pub instance Layer UuidV7RequestIdLayer s {
+    def applyLayer(cfg: UuidV7RequestIdLayer, next) = (req: Request, st) -> match cfg {
+        UuidV7Live { headerName, fallbackMu } -> applyRequestIdHeader(
+            headerName,
+            req,
+            () -> match v7() {
+                Ok(u) -> uuidToString(u),
+                Err(_) -> nextMonotonicV7(fallbackMu, 1735689600000i64),
+            },
+            next,
+            st,
+        ),
+        UuidV7FixedClock { headerName, fixedTsMs, mu } -> applyRequestIdHeader(
+            headerName,
+            req,
+            () -> nextMonotonicV7(mu, fixedTsMs),
+            next,
+            st,
+        ),
+    }
+}

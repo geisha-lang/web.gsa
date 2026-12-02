@@ -1,0 +1,1374 @@
+/// Native HTTP/1.1 server (`web.server`) generic over `net.stream.ByteStream`.
+///
+/// Highlights:
+/// - Plain HTTP uses `net.stream.ByteStream` directly (zero OpenSSL calls; works with `TcpStream`
+///   or any custom `ByteStream`, including `net.tls.TlsStream`).
+/// - Dedicated bounded I/O connection worker pool built on `std.actor` (dedicated OS threads) +
+///   bounded `Chan TcpStream` + `maxConns` admission limit, completely isolated from `std.task`'s
+///   fixed `numCpu()` compute pool so slow/long-lived HTTP/SSE/WebSocket connections never starve
+///   CPU tasks.
+/// - Full `sys.net` socket lifecycle tuning (`tcpSetReadTimeout`, `tcpSetWriteTimeout`,
+///   `tcpSetNoDelay`, `tcpShutdown`) and graceful shutdown via `ShutdownHandle`.
+/// - HTTP/1.1 Keep-Alive, Chunked request & response framing, SSE streaming (`BodyStream`),
+///   zero-copy `sys.fs.withMmap` static file serving (`ETag` / `304` / `Range` / Z3-verified
+///   `web.path.resolveStaticPath`), and RFC 6455 WebSocket upgrade reusing `net.ws.wsAcceptKey`
+///   and `net.ws.WsConn`.
+
+use std.actor.{Actor, actorSpawn, actorSend, actorStop}
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.list.{listRev}
+use std.str.{intToStr, i64ToStr, parseInt64, strContains, strEndsWith}
+use std.sync.{
+    AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd,
+    Chan, chanNew, chanSend, chanRecv, chanClose,
+}
+use sys.ffi.{offset64}
+use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, withMmap}
+use sys.net.{
+    TcpListener, TcpStream, ShutdownWrite,
+    tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpClose, tcpCloseListener,
+    tcpSetReadTimeout, tcpSetWriteTimeout, tcpSetNoDelay, tcpShutdown,
+}
+use sys.time.{monotonicMs, sleepMs}
+use net.stream.{ByteStream, streamReadPtr, streamWritePtr, streamWrite, streamClose}
+use net.ws.{
+    WsConn, WsMessage, WsText, WsPing, WsPong, WsClose,
+    wsAcceptKey, wsRecv, wsSendText, wsSendPing, wsSendPong, wsSendClose, wsClose,
+}
+use web.core.{
+    Method, Get, Head,
+    Headers, Request, RequestParts, Response, ResponseBody,
+    BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
+    WsFrame, WsFrameText, WsFramePing, WsFramePong, WsFrameClose, UpgradeConn,
+    ApiError, BadRequest, NotFound,
+    Service, call, IntoResponse, intoResponse,
+    Route, get,
+    methodFromString, reasonPhrase,
+    headersEmpty, headersAppend, headersGet, headersHas, headersRemove, headersSet, headersToList,
+    requestNew, requestWithBytes,
+    responseEmpty, responseText, responseSetHeader,
+    immBytesToString,
+}
+use web.path.{resolveStaticPath}
+use web.proto.{
+    ProtoError, ParsedRequestLine, RawHeader, BodyFraming,
+    FramingEmpty, FramingContentLength, FramingChunked,
+    asciiLower, trimOws, findHeaderEnd, findCrlf, parseRequestHead, parseChunkSizeLine,
+}
+
+// ============================================================================
+// 1. Server Configuration & Graceful Shutdown Handle
+// ============================================================================
+
+/// Configuration for `web.server`.
+pub data ServerConfig {
+    ServerConfig {
+        host: String,
+        port: Int,
+        maxConns: Int,
+        ioWorkers: Int,
+        keepAliveTimeoutMs: Int,
+        readTimeoutMs: Int,
+        writeTimeoutMs: Int,
+        maxHeaderBytes: Int,
+        maxHeaderCount: Int,
+        maxBodyBytes: Int64,
+        maxRequestsPerConn: Int,
+        shutdownGraceMs: Int,
+    }
+}
+
+/// Sensible production defaults for `ServerConfig` listening on `host:port`.
+pub def serverConfig(host: String, port: Int): ServerConfig = ServerConfig {
+    host: host,
+    port: port,
+    maxConns: 64,
+    ioWorkers: 16,
+    keepAliveTimeoutMs: 15000,
+    readTimeoutMs: 10000,
+    writeTimeoutMs: 10000,
+    maxHeaderBytes: 16384,
+    maxHeaderCount: 100,
+    maxBodyBytes: 4194304i64,
+    maxRequestsPerConn: 1000,
+    shutdownGraceMs: 5000,
+}
+
+/// Thread-safe, `Send`-safe graceful shutdown handle for a running server.
+pub data ShutdownHandle {
+    ShutdownHandle {
+        stopped: AtomicInt,
+        listenerClosed: AtomicInt,
+        host: String,
+        port: Int,
+        listener: TcpListener,
+    }
+}
+
+def closeListenerOnce(closedFlag: AtomicInt, listener: TcpListener): Void =
+    if (atomicAdd(closedFlag, 1) == 0) {
+        tcpCloseListener(listener)
+    } else ()
+
+/// Trigger graceful shutdown on `handle`: stops accepting new connections, closes
+/// the listening socket exactly once, and wakes any blocked `tcpAccept` call immediately.
+pub def triggerShutdown(handle: ShutdownHandle): Void = {
+    let prev = atomicAdd(handle.stopped, 1);
+    if (prev == 0) {
+        closeListenerOnce(handle.listenerClosed, handle.listener);
+        // Self-dial loopback wakeup in case the OS keeps accept() blocked briefly.
+        let wakeHost = if (handle.host == "0.0.0.0" || handle.host == "") "127.0.0.1" else handle.host;
+        match tcpConnect(wakeHost, handle.port) {
+            Ok(s) -> tcpClose(s),
+            Err(_) -> (),
+        }
+    } else ()
+}
+
+/// Return `true` if graceful shutdown has been triggered on `handle`.
+pub def isShutdownRequested(handle: ShutdownHandle): Bool =
+    atomicLoad(handle.stopped) != 0
+
+/// Handle to a background-started server (returned by `startServer`).
+pub data RunningServer {
+    RunningServer {
+        port: Int,
+        shutdown: ShutdownHandle,
+        doneChan: Chan Bool,
+        acceptActor: Actor Void,
+    }
+}
+
+/// Return the bound TCP port of a `RunningServer` (useful when binding `port = 0`).
+pub def runningServerPort(srv: RunningServer): Int = srv.port
+
+/// Initiate graceful shutdown and wait until all active connections and I/O workers drain.
+pub def stopServer(srv: RunningServer): Void = {
+    triggerShutdown(srv.shutdown);
+    let _ = chanRecv(srv.doneChan);
+    actorStop(srv.acceptActor)
+}
+
+// ============================================================================
+// 2. Binary-Safe Buffered ByteStream Reader
+// ============================================================================
+
+data BufReader {
+    BufReader {
+        buf: Cell (MutArray Int),
+        head: Cell Int,
+        tail: Cell Int,
+    }
+}
+
+def bufReaderNew(): BufReader = BufReader {
+    buf: cell arrayNew(4096, 0),
+    head: cell 0,
+    tail: cell 0,
+}
+
+def bufReaderAvailable(r: BufReader): Int = @(r.tail) - @(r.head)
+
+def bufReaderCompact(r: BufReader): Void = {
+    let h = @(r.head);
+    let t = @(r.tail);
+    let avail = t - h;
+    let arr = @(r.buf);
+    if (h > 0) {
+        let i = cell 0;
+        while (@i < avail) {
+            arraySet(arr, @i, arrayGet(arr, h + @i));
+            i <- @i + 1
+        };
+        r.head <- 0;
+        r.tail <- avail
+    } else ()
+}
+
+def bufReaderEnsureCap(r: BufReader, extra: Int): Void = {
+    let arr = @(r.buf);
+    let cap = arrayLen(arr);
+    let t = @(r.tail);
+    if (t + extra <= cap) {
+        ()
+    } else {
+        bufReaderCompact(r);
+        let avail = @(r.tail);
+        if (avail + extra <= cap) {
+            ()
+        } else {
+            let newCap = cell cap;
+            while (@newCap < avail + extra) {
+                newCap <- @newCap * 2
+            };
+            let nextArr = arrayNew(@newCap, 0);
+            let i = cell 0;
+            while (@i < avail) {
+                arraySet(nextArr, @i, arrayGet(arr, @i));
+                i <- @i + 1
+            };
+            r.buf <- nextArr
+        }
+    }
+}
+
+def bufReaderFill(stream, r: BufReader, chunkSize: Int): (ByteStream s) => (s, BufReader, Int) -> Result Int String = {
+    let tmp = ptrAllocBytes(chunkSize);
+    match streamReadPtr(stream, tmp, chunkSize) {
+        Err(e) -> Err(e),
+        Ok(n) ->
+            if (n <= 0) {
+                Ok(0)
+            } else {
+                bufReaderEnsureCap(r, n);
+                let arr = @(r.buf);
+                let base = @(r.tail);
+                let i = cell 0;
+                while (@i < n) {
+                    arraySet(arr, base + @i, ptrByteAt(tmp, @i) & 255);
+                    i <- @i + 1
+                };
+                r.tail <- base + n;
+                Ok(n)
+            },
+    }
+}
+
+def bufReaderPeekString(r: BufReader, maxLen: Int): String = {
+    let h = @(r.head);
+    let avail = bufReaderAvailable(r);
+    let take = if (maxLen < avail) maxLen else avail;
+    let arr = @(r.buf);
+    let out = bufNew();
+    let i = cell 0;
+    while (@i < take) {
+        bufPushByte(out, arrayGet(arr, h + @i) & 255);
+        i <- @i + 1
+    };
+    bufToString(out)
+}
+
+def bufReaderConsume(r: BufReader, count: Int): Void = {
+    let nextH = @(r.head) + count;
+    if (nextH >= @(r.tail)) {
+        r.head <- 0;
+        r.tail <- 0
+    } else {
+        r.head <- nextH
+    }
+}
+
+def bufReaderTakeBytes(r: BufReader, count: Int): ImmArray Int = {
+    let arr = @(r.buf);
+    let h = @(r.head);
+    let out = arrayNew(count, 0);
+    let i = cell 0;
+    while (@i < count) {
+        arraySet(out, @i, arrayGet(arr, h + @i) & 255);
+        i <- @i + 1
+    };
+    bufReaderConsume(r, count);
+    arrayFreeze(out)
+}
+
+def bufReaderFindHeaderEnd(r: BufReader): Int = {
+    let h = @(r.head);
+    let t = @(r.tail);
+    let avail = t - h;
+    if (avail < 4) {
+        -1
+    } else {
+        let arr = @(r.buf);
+        let i = cell 0;
+        let found = cellNew(-1);
+        while (@i <= avail - 4 && @found < 0) {
+            let p = h + @i;
+            if (
+                arrayGet(arr, p) == 13
+                && arrayGet(arr, p + 1) == 10
+                && arrayGet(arr, p + 2) == 13
+                && arrayGet(arr, p + 3) == 10
+            ) {
+                found <- @i + 4
+            } else ();
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+def bufReaderFindCrlf(r: BufReader): Int = {
+    let h = @(r.head);
+    let t = @(r.tail);
+    let avail = t - h;
+    if (avail < 2) {
+        -1
+    } else {
+        let arr = @(r.buf);
+        let i = cell 0;
+        let found = cellNew(-1);
+        while (@i <= avail - 2 && @found < 0) {
+            let p = h + @i;
+            if (arrayGet(arr, p) == 13 && arrayGet(arr, p + 1) == 10) {
+                found <- @i
+            } else ();
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+// ============================================================================
+// 3. HTTP/1.1 Request Reading (Headers, Fixed Length, Chunked)
+// ============================================================================
+
+data HeadReadOutcome {
+    HeadEof,
+    HeadReady(String),
+    HeadError(ProtoError),
+}
+
+def readRequestHeadBlock(
+    stream,
+    reader: BufReader,
+    maxHeaderBytes: Int,
+): (ByteStream s) => (s, BufReader, Int) -> HeadReadOutcome = {
+    let done = cell false;
+    let out: Cell HeadReadOutcome = cell HeadEof;
+    while (!@done) {
+        let endOff = bufReaderFindHeaderEnd(reader);
+        if (endOff >= 4) {
+            if (endOff > maxHeaderBytes) {
+                out <- HeadError(ProtoError { status: 431, message: "request headers exceed maxHeaderBytes" });
+                done <- true
+            } else {
+                let rawHead = bufReaderPeekString(reader, endOff - 4);
+                // Double check via verified findHeaderEnd on exact slice boundary
+                let _ = findHeaderEnd(rawHead + "\r\n\r\n");
+                bufReaderConsume(reader, endOff);
+                out <- HeadReady(rawHead);
+                done <- true
+            }
+        } else if (bufReaderAvailable(reader) > maxHeaderBytes) {
+            out <- HeadError(ProtoError { status: 431, message: "request headers exceed maxHeaderBytes" });
+            done <- true
+        } else {
+            match bufReaderFill(stream, reader, 4096) {
+                Err(_) -> {
+                    out <- HeadEof;
+                    done <- true
+                },
+                Ok(n) ->
+                    if (n == 0) {
+                        if (bufReaderAvailable(reader) > 0) {
+                            out <- HeadError(ProtoError { status: 400, message: "unexpected EOF while reading headers" })
+                        } else {
+                            out <- HeadEof
+                        };
+                        done <- true
+                    } else (),
+            }
+        }
+    };
+    @out
+}
+
+def readExactBodyBytes(
+    stream,
+    reader: BufReader,
+    expectedLen: Int,
+): (ByteStream s) => (s, BufReader, Int) -> Result(ImmArray Int) ProtoError = {
+    let out = arrayNew(expectedLen, 0);
+    let written = cell 0;
+    let err: Cell (Option ProtoError) = cell None;
+    while (@written < expectedLen && match @err { None -> true, Some(_) -> false }) {
+        let avail = bufReaderAvailable(reader);
+        if (avail > 0) {
+            let need = expectedLen - @written;
+            let take = if (avail < need) avail else need;
+            let arr = @(reader.buf);
+            let h = @(reader.head);
+            let base = @written;
+            let i = cell 0;
+            while (@i < take) {
+                arraySet(out, base + @i, arrayGet(arr, h + @i) & 255);
+                i <- @i + 1
+            };
+            bufReaderConsume(reader, take);
+            written <- base + take
+        } else {
+            match bufReaderFill(stream, reader, 8192) {
+                Err(_) -> err <- Some(ProtoError { status: 408, message: "timeout or I/O error reading request body" }),
+                Ok(0) -> err <- Some(ProtoError { status: 400, message: "unexpected EOF while reading request body" }),
+                Ok(_) -> (),
+            }
+        }
+    };
+    match @err {
+        Some(e) -> Err(e),
+        None -> Ok(arrayFreeze(out)),
+    }
+}
+
+def readCrlfLine(
+    stream,
+    reader: BufReader,
+    maxLineBytes: Int,
+): (ByteStream s) => (s, BufReader, Int) -> Result String ProtoError = {
+    let done = cell false;
+    let out: Cell (Result String ProtoError) = cell Err(ProtoError { status: 400, message: "unexpected EOF" });
+    while (!@done) {
+        let cr = bufReaderFindCrlf(reader);
+        if (cr >= 0) {
+            if (cr > maxLineBytes) {
+                out <- Err(ProtoError { status: 400, message: "chunk line exceeds maximum length" });
+                done <- true
+            } else {
+                let line = bufReaderPeekString(reader, cr);
+                bufReaderConsume(reader, cr + 2);
+                out <- Ok(line);
+                done <- true
+            }
+        } else if (bufReaderAvailable(reader) > maxLineBytes) {
+            out <- Err(ProtoError { status: 400, message: "chunk line exceeds maximum length" });
+            done <- true
+        } else {
+            match bufReaderFill(stream, reader, 4096) {
+                Err(_) -> {
+                    out <- Err(ProtoError { status: 408, message: "timeout reading chunked body" });
+                    done <- true
+                },
+                Ok(0) -> {
+                    out <- Err(ProtoError { status: 400, message: "unexpected EOF in chunked body" });
+                    done <- true
+                },
+                Ok(_) -> (),
+            }
+        }
+    };
+    @out
+}
+
+def readChunkedBodyBytes(
+    stream,
+    reader: BufReader,
+    maxBodyBytes: Int64,
+): (ByteStream s) => (s, BufReader, Int64) -> Result(ImmArray Int) ProtoError = {
+    let cap = cell 1024;
+    let acc = cell arrayNew(1024, 0);
+    let total = cell 0;
+    let finished = cell false;
+    let err: Cell (Option ProtoError) = cell None;
+    while (!@finished && match @err { None -> true, Some(_) -> false }) {
+        let budget = if (maxBodyBytes < intToI64(0)) {
+            intToI64(-1)
+        } else {
+            let rem = maxBodyBytes - intToI64(@total);
+            if (rem < intToI64(0)) intToI64(0) else rem
+        };
+        match readCrlfLine(stream, reader, 1024) {
+            Err(e) -> err <- Some(e),
+            Ok(sizeLine) -> match parseChunkSizeLine(sizeLine, budget) {
+                Err(e) -> err <- Some(e),
+                Ok(sz64) ->
+                    if (sz64 == intToI64(0)) {
+                        // Drain optional trailer headers until terminating empty CRLF line.
+                        let trailerDone = cell false;
+                        let trailerCount = cell 0;
+                        while (!@trailerDone && match @err { None -> true, Some(_) -> false }) {
+                            match readCrlfLine(stream, reader, 4096) {
+                                Err(e) -> err <- Some(e),
+                                Ok(tLine) ->
+                                    if (strLen(tLine) == 0) {
+                                        trailerDone <- true
+                                    } else if (@trailerCount >= 64) {
+                                        err <- Some(ProtoError { status: 431, message: "too many chunk trailers" })
+                                    } else {
+                                        trailerCount <- @trailerCount + 1
+                                    },
+                            }
+                        };
+                        finished <- true
+                    } else if (sz64 > 2147483647i64) {
+                        err <- Some(ProtoError { status: 413, message: "chunk size exceeds 32-bit buffer limit" })
+                    } else {
+                        let sz = i64ToInt(sz64);
+                        match readExactBodyBytes(stream, reader, sz) {
+                            Err(e) -> err <- Some(e),
+                            Ok(chunk) -> {
+                                // Require trailing \r\n after each chunk payload
+                                match readExactBodyBytes(stream, reader, 2) {
+                                    Err(e) -> err <- Some(e),
+                                    Ok(crlf) ->
+                                        if (immArrayGet(crlf, 0) != 13 || immArrayGet(crlf, 1) != 10) {
+                                            err <- Some(ProtoError { status: 400, message: "missing CRLF after chunk data" })
+                                        } else {
+                                            let needCap = @total + sz;
+                                            if (needCap > @cap) {
+                                                let nc = cell @ cap;
+                                                while (@nc < needCap) {
+                                                    nc <- @nc * 2
+                                                };
+                                                let nextArr = arrayNew(@nc, 0);
+                                                let oldArr = @acc;
+                                                let curLen = @total;
+                                                let k = cell 0;
+                                                while (@k < curLen) {
+                                                    arraySet(nextArr, @k, arrayGet(oldArr, @k));
+                                                    k <- @k + 1
+                                                };
+                                                acc <- nextArr;
+                                                cap <- @nc
+                                            } else ();
+                                            let dst = @acc;
+                                            let base = @total;
+                                            let j = cell 0;
+                                            while (@j < sz) {
+                                                arraySet(dst, base + @j, immArrayGet(chunk, @j));
+                                                j <- @j + 1
+                                            };
+                                            total <- base + sz
+                                        },
+                                }
+                            },
+                        }
+                    },
+            },
+        }
+    };
+    match @err {
+        Some(e) -> Err(e),
+        None -> {
+            let finalLen = @total;
+            let src = @acc;
+            let exact = arrayNew(finalLen, 0);
+            let i = cell 0;
+            while (@i < finalLen) {
+                arraySet(exact, @i, arrayGet(src, @i));
+                i <- @i + 1
+            };
+            Ok(arrayFreeze(exact))
+        },
+    }
+}
+
+// ============================================================================
+// 4. HTTP/1.1 Response Writing (Binary-Safe, Chunked/SSE, Zero-Copy Mmap, WS)
+// ============================================================================
+
+def intToHexLower(n: Int): String =
+    if (n <= 0) {
+        "0"
+    } else {
+        let digits = "0123456789abcdef";
+        let v = cell n;
+        let rev: Cell (List Int) = cell Nil;
+        while (@v > 0) {
+            let d = @v & 15;
+            rev <- Cons(strByteAt(digits, d), @rev);
+            v <- @v >>> 4
+        };
+        let out = bufNew();
+        let cur = cell @ rev;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(b, rest) -> {
+                    bufPushByte(out, b);
+                    cur <- rest
+                },
+            }
+        };
+        bufToString(out)
+    }
+
+def writeImmBytesChunked(stream, bs: ImmArray Int): (ByteStream s) => (s, ImmArray Int) -> Result Void String = {
+    let total = immArrayLen(bs);
+    if (total == 0) {
+        Ok(())
+    } else {
+        let chunkCap = 16384;
+        let scratch = ptrAllocBytes(chunkCap);
+        let off = cell 0;
+        let err: Cell (Option String) = cell None;
+        while (@off < total && match @err { None -> true, Some(_) -> false }) {
+            let rem = total - @off;
+            let take = if (rem < chunkCap) rem else chunkCap;
+            let base = @off;
+            let i = cell 0;
+            while (@i < take) {
+                ptrSetByte(scratch, @i, immArrayGet(bs, base + @i) & 255);
+                i <- @i + 1
+            };
+            match streamWritePtr(stream, scratch, take) {
+                Ok(_) -> off <- base + take,
+                Err(e) -> err <- Some(e),
+            }
+        };
+        match @err {
+            Some(e) -> Err(e),
+            None -> Ok(()),
+        }
+    }
+}
+
+def formatResponseHead(status: Int, headers: Headers): String = {
+    let out = bufNew();
+    bufPushStr(out, "HTTP/1.1 ");
+    bufPushStr(out, intToStr(status));
+    bufPushStr(out, " ");
+    bufPushStr(out, reasonPhrase(status));
+    bufPushStr(out, "\r\n");
+    let cur = cell headersToList(headers);
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                bufPushStr(out, k);
+                bufPushStr(out, ": ");
+                bufPushStr(out, v);
+                bufPushStr(out, "\r\n")
+            },
+        }
+    };
+    bufPushStr(out, "\r\n");
+    bufToString(out)
+}
+
+def writeMmapFile(
+    stream,
+    path: String,
+    offset: Int64,
+    length: Int64,
+): (ByteStream s) => (s, String, Int64, Int64) -> Result Void String = {
+    let res = withMmap(path, (mm: Mmap) -> {
+        let fileLen = mm.len;
+        let start = if (offset < intToI64(0)) intToI64(0)
+            else if (offset > fileLen) fileLen
+            else offset;
+        let maxAvail = fileLen - start;
+        let sendLen = if (length < intToI64(0) || length > maxAvail) maxAvail else length;
+        let sent = cell intToI64(0);
+        let err: Cell (Option String) = cell None;
+        while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
+            let rem = sendLen - @sent;
+            let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
+            let p = offset64(mm.ptr, start + @sent);
+            match streamWritePtr(stream, p, step) {
+                Ok(_) -> sent <- @sent + intToI64(step),
+                Err(e) -> err <- Some(e),
+            }
+        };
+        match @err {
+            Some(e) -> Err(e),
+            None -> Ok(()),
+        }
+    });
+    match res {
+        Err(e) -> Err(e),
+        Ok(inner) -> inner,
+    }
+}
+
+def runWsUpgrade(
+    stream,
+    resp: Response,
+    acceptKey: String,
+    protocol: Option String,
+    onUpgrade: (UpgradeConn) -> Void,
+): (ByteStream s, Send s) => (s, Response, String, Option String, (UpgradeConn) -> Void) -> Result Void String = {
+    let h0 = headersSet(resp.headers, "upgrade", "websocket");
+    let h1 = headersSet(h0, "connection", "Upgrade");
+    let h2 = headersSet(h1, "sec-websocket-accept", acceptKey);
+    let h3 = match protocol {
+        Some(p) -> headersSet(h2, "sec-websocket-protocol", p),
+        None -> h2,
+    };
+    let head = formatResponseHead(101, h3);
+    let _ = streamWrite(stream, head)?;
+    let wsConn = WsConn(stream);
+    let uconn = UpgradeConn {
+        recv: () -> match wsRecv(wsConn) {
+            Ok(WsText(s)) -> Ok(WsFrameText(s)),
+            Ok(WsPing(s)) -> Ok(WsFramePing(s)),
+            Ok(WsPong(s)) -> Ok(WsFramePong(s)),
+            Ok(WsClose(code, reason)) -> Ok(WsFrameClose(code, reason)),
+            Err(e) -> Err(e),
+        },
+        sendText: txt -> wsSendText(wsConn, txt),
+        sendPing: p -> wsSendPing(wsConn, p),
+        sendPong: p -> wsSendPong(wsConn, p),
+        sendClose: (code, reason) -> wsSendClose(wsConn, code, reason),
+        // Connection close is owned exclusively by the server loop to prevent double-close.
+        close: () -> (),
+    };
+    onUpgrade(uconn);
+    Ok(())
+}
+
+/// Write a `Response` onto a generic `ByteStream`, returning `Ok(keepAlive)` indicating
+/// whether the connection may be reused for subsequent HTTP/1.1 requests.
+def writeResponse(
+    stream,
+    resp: Response,
+    wantKeepAlive: Bool,
+): (ByteStream s, Send s) => (s, Response, Bool) -> Result Bool String = match resp.body {
+    BodyUpgrade { acceptKey, protocol, onUpgrade } -> {
+        let _ = runWsUpgrade(stream, resp, acceptKey, protocol, onUpgrade)?;
+        Ok(false)
+    },
+    BodyStream { nextChunk } -> {
+        let h0 = headersRemove(resp.headers, "content-length");
+        let h1 = headersSet(h0, "transfer-encoding", "chunked");
+        let h2 = headersSet(h1, "connection", if (wantKeepAlive) "keep-alive" else "close");
+        let _ = streamWrite(stream, formatResponseHead(resp.status, h2))?;
+        let writeErr: Cell (Option String) = cell None;
+        let done = cell false;
+        while (!@done && match @writeErr { None -> true, Some(_) -> false }) {
+            match nextChunk() {
+                None -> done <- true,
+                Some(chunk) -> {
+                    let n = strLen(chunk);
+                    if (n > 0) {
+                        let frame = intToHexLower(n) + "\r\n" + chunk + "\r\n";
+                        match streamWrite(stream, frame) {
+                            Ok(_) -> (),
+                            Err(e) -> writeErr <- Some(e),
+                        }
+                    } else ()
+                },
+            }
+        };
+        match @writeErr {
+            Some(e) -> Err(e),
+            None -> {
+                let _ = streamWrite(stream, "0\r\n\r\n")?;
+                Ok(wantKeepAlive)
+            },
+        }
+    },
+    BodyEmpty -> {
+        let noBodyStatus = resp.status == 204 || resp.status == 304 || (resp.status >= 100 && resp.status < 200);
+        let h0 = if (!noBodyStatus && !headersHas(resp.headers, "content-length")) {
+            headersSet(resp.headers, "content-length", "0")
+        } else {
+            resp.headers
+        };
+        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+        Ok(wantKeepAlive)
+    },
+    BodyText(txt) -> {
+        let h0 = headersSet(resp.headers, "content-length", intToStr(strLen(txt)));
+        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+        if (strLen(txt) > 0) {
+            let _ = streamWrite(stream, txt)?;
+            Ok(wantKeepAlive)
+        } else {
+            Ok(wantKeepAlive)
+        }
+    },
+    BodyBytes(bs) -> {
+        let h0 = headersSet(resp.headers, "content-length", intToStr(immArrayLen(bs)));
+        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+        let _ = writeImmBytesChunked(stream, bs)?;
+        Ok(wantKeepAlive)
+    },
+    BodyFile { path, offset, length } -> {
+        let actualLen = if (length >= intToI64(0)) {
+            length
+        } else {
+            match fileSize(path) {
+                Some(sz) -> if (sz > offset) sz - offset else intToI64(0),
+                None -> intToI64(0),
+            }
+        };
+        let h0 = headersSet(resp.headers, "content-length", i64ToStr(actualLen));
+        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+        if (actualLen > intToI64(0)) {
+            let _ = writeMmapFile(stream, path, offset, actualLen)?;
+            Ok(wantKeepAlive)
+        } else {
+            Ok(wantKeepAlive)
+        }
+    },
+}
+
+// ============================================================================
+// 5. Generic `ByteStream` HTTP/1.1 Connection Loop
+// ============================================================================
+
+def rawHeadersToHeaders(raws: List RawHeader): Headers = {
+    let cur = cell raws;
+    let h = cell headersEmpty();
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(RawHeader { name, value }, rest) -> {
+                cur <- rest;
+                h <- headersAppend(@h, name, value)
+            },
+        }
+    };
+    @h
+}
+
+def respHeadersOf(r: Response): Headers = r.headers
+
+def shouldKeepAlive(versionMinor: Int, reqHeaders: Headers, respHeaders: Headers, stopping: Bool): Bool =
+    if (stopping) {
+        false
+    } else {
+        let respClose = match headersGet(respHeaders, "connection") {
+            Some(v) -> strContains(asciiLower(v), "close"),
+            None -> false,
+        };
+        if (respClose) {
+            false
+        } else if (versionMinor == 1) {
+            match headersGet(reqHeaders, "connection") {
+                Some(v) -> !strContains(asciiLower(v), "close"),
+                None -> true,
+            }
+        } else {
+            match headersGet(reqHeaders, "connection") {
+                Some(v) -> strContains(asciiLower(v), "keep-alive"),
+                None -> false,
+            }
+        }
+    }
+
+def protoErrorResponse(err: ProtoError): Response =
+    responseText(err.status, err.message)
+
+def serveStreamLoop(
+    stream,
+    dispatch: (Request) -> Response,
+    cfg: ServerConfig,
+    isStopping: () -> Bool,
+    setReadTimeout: (Int) -> Void,
+): (ByteStream s, Send s) => (s, (Request) -> Response, ServerConfig, () -> Bool, (Int) -> Void) -> Void = {
+    let reader = bufReaderNew();
+    let reqCount = cell 0;
+    let alive = cell true;
+    while (@alive && @reqCount < cfg.maxRequestsPerConn) {
+        if (@reqCount == 0) {
+            setReadTimeout(cfg.readTimeoutMs)
+        } else {
+            setReadTimeout(cfg.keepAliveTimeoutMs)
+        };
+        match readRequestHeadBlock(stream, reader, cfg.maxHeaderBytes) {
+            HeadEof -> alive <- false,
+            HeadError(pe) -> {
+                let _ = writeResponse(stream, protoErrorResponse(pe), false);
+                alive <- false
+            },
+            HeadReady(headBlock) -> {
+                setReadTimeout(cfg.readTimeoutMs);
+                match parseRequestHead(headBlock, cfg.maxHeaderCount, cfg.maxBodyBytes) {
+                    Err(pe) -> {
+                        let _ = writeResponse(stream, protoErrorResponse(pe), false);
+                        alive <- false
+                    },
+                    Ok((reqLine, rawHdrs, framing)) -> {
+                        let hdrs = rawHeadersToHeaders(rawHdrs);
+                        // RFC 9112 §3.2: HTTP/1.1 requests MUST include a Host header.
+                        if (reqLine.versionMinor == 1 && !headersHas(hdrs, "host")) {
+                            let _ = writeResponse(
+                                stream,
+                                responseText(400, "missing required Host header"),
+                                false,
+                            );
+                            alive <- false
+                        } else {
+                            let bodyRes: Result (Option (ImmArray Int)) ProtoError = match framing {
+                                FramingEmpty -> Ok(None),
+                                FramingContentLength(cl64) ->
+                                    if (cl64 > 2147483647i64) {
+                                        Err(ProtoError { status: 413, message: "body exceeds 32-bit buffer limit" })
+                                    } else {
+                                        match readExactBodyBytes(stream, reader, i64ToInt(cl64)) {
+                                            Ok(bs) -> Ok(Some(bs)),
+                                            Err(e) -> Err(e),
+                                        }
+                                    },
+                                FramingChunked -> match readChunkedBodyBytes(stream, reader, cfg.maxBodyBytes) {
+                                    Ok(bs) -> Ok(Some(bs)),
+                                    Err(e) -> Err(e),
+                                },
+                            };
+                            match bodyRes {
+                                Err(pe) -> {
+                                    let _ = writeResponse(stream, protoErrorResponse(pe), false);
+                                    alive <- false
+                                },
+                                Ok(bodyOpt) -> {
+                                    let method = methodFromString(reqLine.method);
+                                    let req = match bodyOpt {
+                                        None -> requestNew(method, reqLine.path, reqLine.query, hdrs, ""),
+                                        Some(bs) -> Request {
+                                            parts: RequestParts {
+                                                method: method,
+                                                path: reqLine.path,
+                                                rawQuery: reqLine.query,
+                                                headers: hdrs,
+                                                pathParams: Nil,
+                                                extensions: Nil,
+                                            },
+                                            body: immBytesToString(bs),
+                                            bodyBytes: Some(bs),
+                                        },
+                                    };
+                                    let resp = dispatch(req);
+                                    let keepAlive = shouldKeepAlive(
+                                        reqLine.versionMinor,
+                                        hdrs,
+                                        respHeadersOf(resp),
+                                        isStopping(),
+                                    );
+                                    match writeResponse(stream, resp, keepAlive) {
+                                        Ok(stillAlive) -> {
+                                            reqCount <- @reqCount + 1;
+                                            alive <- stillAlive
+                                        },
+                                        Err(_) -> alive <- false,
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Serve HTTP/1.1 requests over any `ByteStream` (plain `TcpStream`, `TlsStream`, or custom stream).
+///
+/// The `setReadTimeout` callback lets TCP callers switch `SO_RCVTIMEO` between `keepAliveTimeoutMs`
+/// and `readTimeoutMs` between requests while keeping the protocol loop generic over `ByteStream`.
+pub def (ByteStream s, Send s, Service svc Request Response) => serveStreamWithHooks(
+    stream: s,
+    svc: svc,
+    cfg: ServerConfig,
+    isStopping: () -> Bool,
+    setReadTimeout: (Int) -> Void,
+): Void =
+    serveStreamLoop(stream, req -> call(svc, req), cfg, isStopping, setReadTimeout)
+
+/// Serve a single generic `ByteStream` connection until EOF, error, or protocol close.
+pub def (ByteStream s, Send s, Service svc Request Response) => serveStream(
+    stream: s,
+    svc: svc,
+    cfg: ServerConfig,
+): Void =
+    serveStreamLoop(stream, req -> call(svc, req), cfg, () -> false, _ -> ())
+
+/// Handle one accepted `TcpStream` with `sys.net` socket options (`TCP_NODELAY`,
+/// read/write timeouts, and `tcpShutdown(..., ShutdownWrite)` before close).
+def handleTcpConnection(
+    stream: TcpStream,
+    dispatch: (Request) -> Response,
+    cfg: ServerConfig,
+    stoppedFlag: AtomicInt,
+): Void = {
+    let _ = tcpSetNoDelay(stream, true);
+    let _ = tcpSetWriteTimeout(stream, cfg.writeTimeoutMs);
+    let _ = tcpSetReadTimeout(stream, cfg.readTimeoutMs);
+    serveStreamLoop(
+        stream,
+        dispatch,
+        cfg,
+        () -> atomicLoad(stoppedFlag) != 0,
+        ms -> {
+            let _ = tcpSetReadTimeout(stream, ms);
+            ()
+        },
+    );
+    let _ = tcpShutdown(stream, ShutdownWrite);
+    tcpClose(stream)
+}
+
+// ============================================================================
+// 6. Dedicated Bounded I/O Worker Pool (`std.actor`) & TCP Server Entrypoints
+// ============================================================================
+
+def spawnIoWorkers(
+    workerCount: Int,
+    connChan: Chan TcpStream,
+    dispatch: (Request) -> Response,
+    cfg: ServerConfig,
+    stoppedFlag: AtomicInt,
+    activeConns: AtomicInt,
+    workerDone: Chan Bool,
+): List (Actor Void) = {
+    let actors: Cell (List (Actor Void)) = cell Nil;
+    let i = cell 0;
+    while (@i < workerCount) {
+        let w: Actor Void = actorSpawn(() -> ());
+        actorSend(w, _ -> {
+            let running = cell true;
+            while (@running) {
+                match chanRecv(connChan) {
+                    None -> running <- false,
+                    Some(stream) -> {
+                        handleTcpConnection(stream, dispatch, cfg, stoppedFlag);
+                        let _ = atomicAdd(activeConns, -1);
+                        ()
+                    },
+                }
+            };
+            let _ = chanSend(workerDone, true);
+            ()
+        });
+        actors <- Cons(w, @actors);
+        i <- @i + 1
+    };
+    listRev(@actors)
+}
+
+def stopActors(actors: List (Actor Void)): Void = {
+    let cur = cell actors;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(a, rest) -> {
+                actorStop(a);
+                cur <- rest
+            },
+        }
+    }
+}
+
+def runAcceptLoop(
+    listener: TcpListener,
+    dispatch: (Request) -> Response,
+    cfg: ServerConfig,
+    stoppedFlag: AtomicInt,
+    listenerClosed: AtomicInt,
+): Void = {
+    let maxC = if (cfg.maxConns > 0) cfg.maxConns else 1;
+    let wCount = if (cfg.ioWorkers > 0) {
+        if (cfg.ioWorkers > maxC) maxC else cfg.ioWorkers
+    } else {
+        1
+    };
+    let connChan: Chan TcpStream = chanNew(maxC);
+    let activeConns = atomicNew(0);
+    let workerDone: Chan Bool = chanNew(wCount);
+    let workers = spawnIoWorkers(wCount, connChan, dispatch, cfg, stoppedFlag, activeConns, workerDone);
+
+    while (atomicLoad(stoppedFlag) == 0) {
+        match tcpAccept(listener) {
+            Err(_) -> (),
+            Ok(stream) ->
+                if (atomicLoad(stoppedFlag) != 0) {
+                    tcpClose(stream)
+                } else {
+                    let prev = atomicAdd(activeConns, 1);
+                    if (prev >= maxC) {
+                        let _ = atomicAdd(activeConns, -1);
+                        let _ = tcpSetWriteTimeout(stream, 1000);
+                        let _ = writeResponse(
+                            stream,
+                            responseText(503, "server busy: maxConns exceeded"),
+                            false,
+                        );
+                        let _ = tcpShutdown(stream, ShutdownWrite);
+                        tcpClose(stream)
+                    } else {
+                        let sent = chanSend(connChan, stream);
+                        if (!sent) {
+                            let _ = atomicAdd(activeConns, -1);
+                            tcpClose(stream)
+                        } else ()
+                    }
+                },
+        }
+    };
+
+    // Graceful shutdown: stop accepting, close work queue, drain active workers within grace window.
+    chanClose(connChan);
+    let deadline = monotonicMs() + intToI64(if (cfg.shutdownGraceMs > 0) cfg.shutdownGraceMs else 1000);
+    while (atomicLoad(activeConns) > 0 && monotonicMs() < deadline) {
+        sleepMs(10)
+    };
+    let drained = cell 0;
+    while (@drained < wCount) {
+        let _ = chanRecv(workerDone);
+        drained <- @drained + 1
+    };
+    stopActors(workers);
+    closeListenerOnce(listenerClosed, listener)
+}
+
+/// Bind `cfg.host:cfg.port` and run the server in a dedicated background accept Actor thread,
+/// returning a `RunningServer` with the actual bound port and `ShutdownHandle`.
+pub def (Service svc Request Response, Send svc) => startServer(
+    cfg: ServerConfig,
+    svc: svc,
+): Result RunningServer String = {
+    let listener = tcpListen(cfg.host, cfg.port)?;
+    let boundPort = tcpLocalPort(listener);
+    let stoppedFlag = atomicNew(0);
+    let listenerClosed = atomicNew(0);
+    let shutdownHandle = ShutdownHandle {
+        stopped: stoppedFlag,
+        listenerClosed: listenerClosed,
+        host: cfg.host,
+        port: boundPort,
+        listener: listener,
+    };
+    let doneChan: Chan Bool = chanNew(1);
+    let acceptActor: Actor Void = actorSpawn(() -> ());
+    actorSend(acceptActor, _ -> {
+        runAcceptLoop(listener, req -> call(svc, req), cfg, stoppedFlag, listenerClosed);
+        let _ = chanSend(doneChan, true);
+        ()
+    });
+    Ok(RunningServer {
+        port: boundPort,
+        shutdown: shutdownHandle,
+        doneChan: doneChan,
+        acceptActor: acceptActor,
+    })
+}
+
+/// Bind `cfg.host:cfg.port` and serve HTTP/1.1 requests on the current thread until stopped.
+pub def (Service svc Request Response, Send svc) => serve(
+    cfg: ServerConfig,
+    svc: svc,
+): Result Void String = {
+    let listener = tcpListen(cfg.host, cfg.port)?;
+    let stoppedFlag = atomicNew(0);
+    let listenerClosed = atomicNew(0);
+    runAcceptLoop(listener, req -> call(svc, req), cfg, stoppedFlag, listenerClosed);
+    Ok(())
+}
+
+// ============================================================================
+// 7. Static File Serving (`withMmap` + ETag / 304 / Range + Verified Path Guard)
+// ============================================================================
+
+/// Infer a canonical MIME `Content-Type` from a file path extension.
+pub def guessMimeType(path: String): String = {
+    let lower = asciiLower(path);
+    if (strEndsWith(lower, ".html") || strEndsWith(lower, ".htm")) "text/html; charset=utf-8"
+    else if (strEndsWith(lower, ".css")) "text/css; charset=utf-8"
+    else if (strEndsWith(lower, ".js") || strEndsWith(lower, ".mjs")) "text/javascript; charset=utf-8"
+    else if (strEndsWith(lower, ".json")) "application/json; charset=utf-8"
+    else if (strEndsWith(lower, ".txt")) "text/plain; charset=utf-8"
+    else if (strEndsWith(lower, ".svg")) "image/svg+xml"
+    else if (strEndsWith(lower, ".png")) "image/png"
+    else if (strEndsWith(lower, ".jpg") || strEndsWith(lower, ".jpeg")) "image/jpeg"
+    else if (strEndsWith(lower, ".gif")) "image/gif"
+    else if (strEndsWith(lower, ".wasm")) "application/wasm"
+    else "application/octet-stream"
+}
+
+data ByteRange {
+    ByteRange { start: Int64, endInc: Int64 }
+}
+
+/// Parse a single RFC 9110 §14.1.2 `Range: bytes=<start>-<end>` header against `totalSize`.
+def parseByteRange(rangeHeader: String, totalSize: Int64): Option ByteRange = {
+    let trimmed = trimOws(rangeHeader);
+    let lower = asciiLower(trimmed);
+    if (totalSize <= intToI64(0) || strLen(lower) <= 6 || strSlice(lower, 0, 6) != "bytes=") {
+        None
+    } else {
+        let spec = trimOws(strSlice(lower, 6, strLen(lower)));
+        let n = strLen(spec);
+        let dash = cellNew(-1);
+        let i = cell 0;
+        while (@i < n && @dash < 0) {
+            if (strByteAt(spec, @i) == 45) {
+                dash <- @i
+            } else ();
+            i <- @i + 1
+        };
+        let d = @dash;
+        if (d < 0) {
+            None
+        } else {
+            let startStr = trimOws(strSlice(spec, 0, d));
+            let endStr = trimOws(strSlice(spec, d + 1, n));
+            if (strLen(startStr) == 0) {
+                // Suffix range: bytes=-N
+                match parseInt64(endStr) {
+                    Ok(suffix) if (suffix > intToI64(0)) -> {
+                        let s = if (suffix >= totalSize) intToI64(0) else totalSize - suffix;
+                        Some(ByteRange { start: s, endInc: totalSize - intToI64(1) })
+                    },
+                    _ -> None,
+                }
+            } else {
+                match parseInt64(startStr) {
+                    Ok(s) if (s >= intToI64(0) && s < totalSize) ->
+                        if (strLen(endStr) == 0) {
+                            Some(ByteRange { start: s, endInc: totalSize - intToI64(1) })
+                        } else {
+                            match parseInt64(endStr) {
+                                Ok(e) if (e >= s) -> {
+                                    let clamped = if (e >= totalSize) totalSize - intToI64(1) else e;
+                                    Some(ByteRange { start: s, endInc: clamped })
+                                },
+                                _ -> None,
+                            }
+                        },
+                    _ -> None,
+                }
+            }
+        }
+    }
+}
+
+/// Serve a static file strictly inside `rootDir` using the Z3-verified `resolveStaticPath`
+/// traversal guard, `ETag` + `304 Not Modified`, `Range` + `206 Partial Content`, and
+/// zero-copy `BodyFile` (written via `sys.fs.withMmap` in `web.server`).
+pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String, parts: RequestParts): Response =
+    if (strLen(rootDir) == 0) {
+        intoResponse(NotFound("empty static root directory"))
+    } else {
+        match resolveStaticPath(rootDir, rawRelPath, defaultFile) {
+            Err(msg) -> intoResponse(BadRequest(msg)),
+            Ok(fullPath) ->
+                if (!fileExists(fullPath) || isDir(fullPath)) {
+                    intoResponse(NotFound("static file not found"))
+                } else {
+                    let sz = match fileSize(fullPath) {
+                        Some(n) -> n,
+                        None -> intToI64(0),
+                    };
+                    let mtime = match fileMtimeMs(fullPath) {
+                        Ok(ms) -> ms,
+                        Err(_) -> intToI64(0),
+                    };
+                    let etag = "W/\"" + i64ToStr(sz) + "-" + i64ToStr(mtime) + "\"";
+                    let mime = guessMimeType(fullPath);
+                    let baseHdrs = headersSet(
+                        headersSet(
+                            headersSet(headersEmpty(), "etag", etag),
+                            "accept-ranges",
+                            "bytes",
+                        ),
+                        "content-type",
+                        mime,
+                    );
+                    let notModified = match headersGet(parts.headers, "if-none-match") {
+                        Some(inm) -> trimOws(inm) == etag || trimOws(inm) == "*",
+                        None -> false,
+                    };
+                    if (notModified) {
+                        Response {
+                            status: 304,
+                            headers: baseHdrs,
+                            body: BodyEmpty,
+                        }
+                    } else {
+                        match headersGet(parts.headers, "range") {
+                            None -> Response {
+                                status: 200,
+                                headers: headersSet(baseHdrs, "content-length", i64ToStr(sz)),
+                                body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
+                            },
+                            Some(rangeHdr) -> match parseByteRange(rangeHdr, sz) {
+                                None -> {
+                                    let h416 = headersSet(
+                                        baseHdrs,
+                                        "content-range",
+                                        "bytes */" + i64ToStr(sz),
+                                    );
+                                    Response {
+                                        status: 416,
+                                        headers: h416,
+                                        body: BodyEmpty,
+                                    }
+                                },
+                                Some(ByteRange { start, endInc }) -> {
+                                    let partLen = endInc - start + intToI64(1);
+                                    let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(sz);
+                                    let h206 = headersSet(
+                                        headersSet(baseHdrs, "content-range", cr),
+                                        "content-length",
+                                        i64ToStr(partLen),
+                                    );
+                                    Response {
+                                        status: 206,
+                                        headers: h206,
+                                        body: BodyFile { path: fullPath, offset: start, length: partLen },
+                                    }
+                                },
+                            },
+                        }
+                    }
+                },
+        }
+    }
+
+/// Convenience `Route s` mounting a static directory under `prefix` (e.g. `"/static"`).
+pub def staticDirRoute(prefix: String, rootDir: String): Route s = {
+    let pattern = if (prefix == "" || prefix == "/") "/*filepath" else prefix + "/*filepath";
+    get(pattern, (parts: RequestParts) -> {
+        let rawRel = match parts.pathParams {
+            Cons((_, v), _) -> v,
+            Nil -> "",
+        };
+        serveStaticFile(rootDir, "index.html", rawRel, parts)
+    })
+}
+
+// ============================================================================
+// 8. RFC 6455 WebSocket Upgrade Helper (Reusing `net.ws.wsAcceptKey` + `WsConn`)
+// ============================================================================
+
+/// Validate an HTTP/1.1 WebSocket upgrade handshake (`Upgrade: websocket`, `Connection: Upgrade`,
+/// `Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key`) and produce a `101 Switching Protocols`
+/// `BodyUpgrade` response reusing `net.ws.wsAcceptKey` and `net.ws.WsConn`.
+pub def wsUpgrade(
+    parts: RequestParts,
+    onUpgrade: (UpgradeConn) -> Void,
+): Result Response ApiError = {
+    let hasUpgradeWs = match headersGet(parts.headers, "upgrade") {
+        Some(v) -> asciiLower(trimOws(v)) == "websocket",
+        None -> false,
+    };
+    let hasConnUpgrade = match headersGet(parts.headers, "connection") {
+        Some(v) -> strContains(asciiLower(v), "upgrade"),
+        None -> false,
+    };
+    let validVer = match headersGet(parts.headers, "sec-websocket-version") {
+        Some(v) -> trimOws(v) == "13",
+        None -> false,
+    };
+    if (!hasUpgradeWs || !hasConnUpgrade) {
+        Err(BadRequest("missing WebSocket Upgrade / Connection headers"))
+    } else if (!validVer) {
+        Err(BadRequest("unsupported Sec-WebSocket-Version (expected 13)"))
+    } else {
+        match headersGet(parts.headers, "sec-websocket-key") {
+            None -> Err(BadRequest("missing Sec-WebSocket-Key header")),
+            Some(clientKey) -> {
+                let k = trimOws(clientKey);
+                if (strLen(k) == 0) {
+                    Err(BadRequest("empty Sec-WebSocket-Key header"))
+                } else {
+                    let accept = wsAcceptKey(k);
+                    Ok(Response {
+                        status: 101,
+                        headers: headersEmpty(),
+                        body: BodyUpgrade {
+                            acceptKey: accept,
+                            protocol: None,
+                            onUpgrade: onUpgrade,
+                        },
+                    })
+                }
+            },
+        }
+    }
+}

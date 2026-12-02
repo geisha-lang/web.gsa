@@ -1,0 +1,417 @@
+/// End-to-end loopback integration tests for `web.server` (native HTTP/1.1 + WebSocket).
+///
+/// Covers:
+/// - Keep-Alive persistent connection reuse across multiple requests
+/// - Chunked request decoding
+/// - Anti-Request-Smuggling rejection (CL + TE -> 400)
+/// - Gzip + HMAC-SHA256 BearerAuth over real TCP (binary-safe decompression verification)
+/// - Server-Sent Events (`sseResponse` chunked streaming)
+/// - Zero-copy `sys.fs.withMmap` static file serving (`ETag`, `304`, `Range` `206`, traversal `400`)
+/// - RFC 6455 WebSocket upgrade (`wsUpgrade` + `net.ws.wsConnect` echo & ping/pong)
+/// - Read timeout handling
+/// - Graceful shutdown (`stopServer`)
+
+use std.buf.{bufNew, bufPushByte, bufToString}
+use std.str.{intToStr, strContains}
+use sys.fs.{mkdirAll, writeFile, removeDirAll}
+use sys.net.{TcpStream, tcpConnect, tcpWrite, tcpReadPtr, tcpSetReadTimeout, tcpClose}
+use sys.time.{nowMs}
+use compress.{MkBytes as CompMkBytes, gzipDecompress, bytesToString}
+use net.ws.{WsText, WsPing, WsPong, WsClose, wsConnect, wsSendTextMasked, wsRecv, wsSendClose, wsClose}
+use web.core.{
+    RequestParts, Response, Json, Path, Text,
+    WsFrameText, WsFramePing, WsFrameClose, UpgradeConn,
+    FromJson, ToJson,
+    headersGet, sseResponse, sseData, sseEvent,
+    get, post, with, buildRouter, routerLayer,
+}
+use web.layer.{gzipLayer, signBearerToken, bearerAuthLayer, corsLayerDefault}
+use web.request_id.{uuidV7RequestIdLayer}
+use web.server.{
+    ServerConfig, serverConfig, startServer, runningServerPort, stopServer,
+    staticDirRoute, wsUpgrade,
+}
+use web.proto.{findHeaderEnd}
+
+def assertEq(label: String, got: String, want: String): Void =
+    if (got != want) panic("FAIL [" + label + "]: got '" + got + "', want '" + want + "'") else ()
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (!cond) panic("FAIL [" + label + "]: expected true") else ()
+
+pub data EchoReq : FromJson, ToJson {
+    msg: String,
+    n: Int,
+}
+
+pub data EchoResp : FromJson, ToJson {
+    echo: String,
+    doubled: Int,
+}
+
+def readAllBytesFromStream(stream: TcpStream): ImmArray Int = {
+    let cap = cell 4096;
+    let buf = cell arrayNew(4096, 0);
+    let len = cell 0;
+    let tmp = ptrAllocBytes(4096);
+    let done = cell false;
+    while (!@done) {
+        match tcpReadPtr(stream, tmp, 4096) {
+            Err(_) -> done <- true,
+            Ok(n) ->
+                if (n <= 0) {
+                    done <- true
+                } else {
+                    let need = @len + n;
+                    if (need > @cap) {
+                        let nc = cell @ cap;
+                        while (@nc < need) { nc <- @nc * 2 };
+                        let nextArr = arrayNew(@nc, 0);
+                        let oldArr = @buf;
+                        let curLen = @len;
+                        let k = cell 0;
+                        while (@k < curLen) {
+                            arraySet(nextArr, @k, arrayGet(oldArr, @k));
+                            k <- @k + 1
+                        };
+                        buf <- nextArr;
+                        cap <- @nc
+                    } else ();
+                    let dst = @buf;
+                    let base = @len;
+                    let i = cell 0;
+                    while (@i < n) {
+                        arraySet(dst, base + @i, ptrByteAt(tmp, @i) & 255);
+                        i <- @i + 1
+                    };
+                    len <- base + n
+                },
+        }
+    };
+    let finalLen = @len;
+    let src = @buf;
+    let out = arrayNew(finalLen, 0);
+    let i = cell 0;
+    while (@i < finalLen) {
+        arraySet(out, @i, arrayGet(src, @i));
+        i <- @i + 1
+    };
+    arrayFreeze(out)
+}
+
+def immToStr(bs: ImmArray Int): String = {
+    let n = immArrayLen(bs);
+    let out = bufNew();
+    let i = cell 0;
+    while (@i < n) {
+        bufPushByte(out, immArrayGet(bs, @i) & 255);
+        i <- @i + 1
+    };
+    bufToString(out)
+}
+
+def sendRawOnce(port: Int, rawReq: String): ImmArray Int = {
+    let s = match tcpConnect("127.0.0.1", port) {
+        Ok(st) -> st,
+        Err(e) -> panic("tcpConnect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(s, 3000);
+    match tcpWrite(s, rawReq) {
+        Ok(_) -> (),
+        Err(e) -> panic("tcpWrite failed: " + e),
+    };
+    let resp = readAllBytesFromStream(s);
+    tcpClose(s);
+    resp
+}
+
+def readOneHttpResponse(stream: TcpStream): String = {
+    let out = bufNew();
+    let tmp = ptrAllocBytes(4096);
+    let done = cell false;
+    let accum = cell "";
+    while (!@done) {
+        let cur = @accum;
+        let he = findHeaderEnd(cur);
+        if (he >= 4) {
+            // Find Content-Length in headers (simple test helper)
+            let head = strSlice(cur, 0, he);
+            let bodyHave = strLen(cur) - he;
+            let clKey = "content-length: ";
+            let n = strLen(head);
+            let kLen = strLen(clKey);
+            let foundCl = cellNew(-1);
+            let i = cell 0;
+            while (@i <= n - kLen && @foundCl < 0) {
+                if (strSlice(head, @i, @i + kLen) == clKey) {
+                    let j = cellNew(@i + kLen);
+                    let val = cell 0;
+                    while (@j < n && strByteAt(head, @j) >= 48 && strByteAt(head, @j) <= 57) {
+                        val <- @val * 10 + (strByteAt(head, @j) - 48);
+                        j <- @j + 1
+                    };
+                    foundCl <- @val
+                } else ();
+                i <- @i + 1
+            };
+            if (@foundCl >= 0 && bodyHave >= @foundCl) {
+                done <- true
+            } else if (@foundCl < 0) {
+                done <- true
+            } else ()
+        } else ();
+        if (!@done) {
+            match tcpReadPtr(stream, tmp, 4096) {
+                Err(_) -> done <- true,
+                Ok(n) ->
+                    if (n <= 0) {
+                        done <- true
+                    } else {
+                        let k = cell 0;
+                        while (@k < n) {
+                            bufPushByte(out, ptrByteAt(tmp, @k) & 255);
+                            k <- @k + 1
+                        };
+                        accum <- bufToString(out)
+                    },
+            }
+        } else ()
+    };
+    @accum
+}
+
+def extractHeaderLineValue(rawResp: String, lowerKeyPrefix: String): String = {
+    let n = strLen(rawResp);
+    let pLen = strLen(lowerKeyPrefix);
+    let i = cell 0;
+    let res = cell "";
+    while (@i <= n - pLen && strLen(@res) == 0) {
+        if (strSlice(rawResp, @i, @i + pLen) == lowerKeyPrefix) {
+            let j = cellNew(@i + pLen);
+            while (@j < n && strByteAt(rawResp, @j) != 13 && strByteAt(rawResp, @j) != 10) {
+                j <- @j + 1
+            };
+            res <- strSlice(rawResp, @i + pLen, @j)
+        } else ();
+        i <- @i + 1
+    };
+    @res
+}
+
+def testFullServer(): Void = {
+    let tmpDir = "/tmp/geisha_web_static_" + intToStr(i64ToInt(nowMs() & 2147483647i64));
+    let _ = mkdirAll(tmpDir);
+    let staticContent = "0123456789abcdefghijklmnopqrstuvwxyz";
+    match writeFile(tmpDir + "/hello.txt", staticContent) {
+        Ok(_) -> (),
+        Err(e) -> panic("writeFile failed: " + e),
+    };
+
+    let secret = "server-test-secret";
+    let baseRouter = match buildRouter((), [
+        get("/ping", () -> "pong"),
+        post("/echo", (Json(req): Json EchoReq) -> Json(EchoResp { echo: req.msg, doubled: req.n * 2 })),
+        post("/chunked", (Text(body): Text) -> "chunked:" + body),
+        get("/events", () -> sseResponse(emit -> {
+            let _ = emit(sseData("tick-1"));
+            let _ = emit(sseEvent("update", "tick-2"));
+            ()
+        })),
+        with(bearerAuthLayer(secret), [
+            get("/protected", () -> "This is a protected gzip-compressible payload repeated repeated repeated repeated!"),
+        ]),
+        staticDirRoute("/static", tmpDir),
+        get("/ws", (parts: RequestParts) -> wsUpgrade(parts, (conn: UpgradeConn) -> {
+            let running = cell true;
+            while (@running) {
+                match conn.recv() {
+                    Ok(WsFrameText(txt)) -> {
+                        let _ = conn.sendText("ws-echo:" + txt);
+                        ()
+                    },
+                    Ok(WsFramePing(p)) -> {
+                        let _ = conn.sendPong(p);
+                        ()
+                    },
+                    Ok(WsFrameClose(_, _)) -> {
+                        let _ = conn.sendClose(1000, "bye");
+                        running <- false
+                    },
+                    _ -> running <- false,
+                }
+            }
+        })),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildRouter failed: " + e),
+    };
+
+    let router = routerLayer(
+        (corsLayerDefault(), (uuidV7RequestIdLayer(), gzipLayer(32, 6))),
+        baseRouter,
+    );
+
+    let cfg0 = serverConfig("127.0.0.1", 0);
+    let cfg = ServerConfig {
+        host: cfg0.host,
+        port: 0,
+        maxConns: 16,
+        ioWorkers: 4,
+        keepAliveTimeoutMs: 500,
+        readTimeoutMs: 500,
+        writeTimeoutMs: 2000,
+        maxHeaderBytes: cfg0.maxHeaderBytes,
+        maxHeaderCount: cfg0.maxHeaderCount,
+        maxBodyBytes: 65536i64,
+        maxRequestsPerConn: 100,
+        shutdownGraceMs: 2000,
+    };
+
+    let srv = match startServer(cfg, router) {
+        Ok(s) -> s,
+        Err(e) -> panic("startServer failed: " + e),
+    };
+    let port = runningServerPort(srv);
+    assertTrue("bound_port", port > 0);
+
+    // 1. Keep-Alive: 2 sequential requests on a SINGLE TCP connection
+    let kaConn = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("ka connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(kaConn, 2000);
+    let _ = tcpWrite(kaConn, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    let kaResp1 = readOneHttpResponse(kaConn);
+    assertTrue("ka1_200", strContains(kaResp1, "HTTP/1.1 200 OK"));
+    assertTrue("ka1_pong", strContains(kaResp1, "pong"));
+    assertTrue("ka1_rid", strContains(kaResp1, "x-request-id: "));
+
+    let jsonPayload = "{\"msg\":\"geisha\",\"n\":21}";
+    let _ = tcpWrite(
+        kaConn,
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: "
+        + intToStr(strLen(jsonPayload))
+        + "\r\nConnection: close\r\n\r\n"
+        + jsonPayload,
+    );
+    let kaResp2 = immToStr(readAllBytesFromStream(kaConn));
+    tcpClose(kaConn);
+    assertTrue("ka2_200", strContains(kaResp2, "HTTP/1.1 200 OK"));
+    assertTrue("ka2_echo", strContains(kaResp2, "\"echo\":\"geisha\""));
+    assertTrue("ka2_doubled", strContains(kaResp2, "\"doubled\":42"));
+
+    // 2. Chunked request body
+    let chunkedRaw = "POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let chunkedResp = immToStr(sendRawOnce(port, chunkedRaw));
+    assertTrue("chunked_200", strContains(chunkedResp, "HTTP/1.1 200 OK"));
+    assertTrue("chunked_body", strContains(chunkedResp, "chunked:hello world"));
+
+    // 3. Anti-Request-Smuggling (CL + TE -> 400)
+    let smuggleRaw = "POST /chunked HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n";
+    let smuggleResp = immToStr(sendRawOnce(port, smuggleRaw));
+    assertTrue("smuggle_400", strContains(smuggleResp, "HTTP/1.1 400 Bad Request"));
+
+    // 4. Protected + Gzip binary-safe over real TCP
+    let tok = signBearerToken(secret, "bob");
+    let gzRaw = "GET /protected HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+        + tok
+        + "\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    let gzRespBytes = sendRawOnce(port, gzRaw);
+    let gzRespStr = immToStr(gzRespBytes);
+    assertTrue("srv_gz_200", strContains(gzRespStr, "HTTP/1.1 200 OK"));
+    assertTrue("srv_gz_ce", strContains(gzRespStr, "content-encoding: gzip"));
+    let bodyOff = findHeaderEnd(gzRespStr);
+    assertTrue("srv_gz_head_end", bodyOff >= 4);
+    let gzBodyLen = immArrayLen(gzRespBytes) - bodyOff;
+    let gzSliceMut = arrayNew(gzBodyLen, 0);
+    let gi = cell 0;
+    while (@gi < gzBodyLen) {
+        arraySet(gzSliceMut, @gi, immArrayGet(gzRespBytes, bodyOff + @gi));
+        gi <- @gi + 1
+    };
+    let gzSlice = arrayFreeze(gzSliceMut);
+    match gzipDecompress(CompMkBytes(gzSlice, gzBodyLen)) {
+        Ok(dec) -> assertEq(
+            "srv_gz_body",
+            bytesToString(dec),
+            "This is a protected gzip-compressible payload repeated repeated repeated repeated!",
+        ),
+        Err(_) -> panic("real-TCP gzipDecompress failed"),
+    };
+
+    // 5. SSE streaming response (Transfer-Encoding: chunked + text/event-stream)
+    let sseResp = immToStr(sendRawOnce(port, "GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("sse_200", strContains(sseResp, "HTTP/1.1 200 OK"));
+    assertTrue("sse_ct", strContains(sseResp, "text/event-stream"));
+    assertTrue("sse_chunked", strContains(sseResp, "transfer-encoding: chunked"));
+    assertTrue("sse_tick1", strContains(sseResp, "data: tick-1\n\n"));
+    assertTrue("sse_tick2", strContains(sseResp, "event: update\ndata: tick-2\n\n"));
+
+    // 6. Static file via withMmap + ETag / 304 / Range 206 / traversal 400
+    let stResp = immToStr(sendRawOnce(port, "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("static_200", strContains(stResp, "HTTP/1.1 200 OK"));
+    assertTrue("static_body", strContains(stResp, staticContent));
+    let etag = extractHeaderLineValue(stResp, "etag: ");
+    assertTrue("static_etag", strLen(etag) > 4);
+
+    let st304 = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: " + etag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_304", strContains(st304, "HTTP/1.1 304 Not Modified"));
+
+    let st206 = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-6\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_206", strContains(st206, "HTTP/1.1 206 Partial Content"));
+    assertTrue("static_cr", strContains(st206, "content-range: bytes 2-6/36"));
+    let body206Off = findHeaderEnd(st206);
+    assertEq("static_206_slice", strSlice(st206, body206Off, strLen(st206)), "23456");
+
+    let stTrav = immToStr(sendRawOnce(
+        port,
+        "GET /static/%2e%2e/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_trav_400", strContains(stTrav, "HTTP/1.1 400 Bad Request"));
+
+    // 7. WebSocket upgrade reusing net.ws.wsConnect + WsConn
+    let ws = match wsConnect("127.0.0.1", port, "/ws") {
+        Ok(c) -> c,
+        Err(e) -> panic("wsConnect failed: " + e),
+    };
+    match wsSendTextMasked(ws, "hello-ws") {
+        Ok(_) -> (),
+        Err(e) -> panic("wsSendTextMasked failed: " + e),
+    };
+    match wsRecv(ws) {
+        Ok(WsText(reply)) -> assertEq("ws_echo", reply, "ws-echo:hello-ws"),
+        Ok(_) -> panic("expected WsText"),
+        Err(e) -> panic("wsRecv failed: " + e),
+    };
+    let _ = wsSendClose(ws, 1000, "done");
+    wsClose(ws);
+
+    // 8. Read timeout: stalled client sending partial request closes cleanly, server stays healthy
+    let slow = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("slow connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(slow, 2000);
+    let _ = tcpWrite(slow, "GET /ping HTTP/1.1\r\nHost: slow");
+    let _ = readAllBytesFromStream(slow);
+    tcpClose(slow);
+
+    let afterSlow = immToStr(sendRawOnce(port, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("after_timeout_200", strContains(afterSlow, "HTTP/1.1 200 OK"));
+
+    // 9. Graceful shutdown
+    stopServer(srv);
+    let _ = removeDirAll(tmpDir);
+    ()
+}
+
+pub def main(): Void = {
+    testFullServer();
+    printLn("PASS [test_server]")
+}

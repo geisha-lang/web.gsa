@@ -1,0 +1,438 @@
+/// Pure-Geisha cross-target, `Send`-safe middleware layers (`web.layer`).
+///
+/// Compiles cleanly to `native`, `wasm-gc`, and `js` with zero `sys.net` / zero C
+/// dependencies. Every layer ADT holds pure `Send`-safe data (no closure fields) so
+/// arbitrary tuple stacks `(l1, (l2, l3))` compose statically via `Layer (l1, l2) s`
+/// and remain `Send` across `web.server`'s multi-threaded I/O worker pool:
+/// - `CorsLayer`: RFC 6454 / Fetch CORS preflight (`OPTIONS`) & response headers
+/// - `RequestIdLayer`: request-id propagation & monotonic atomic generation
+/// - `GzipLayer`: RFC 1952 gzip compression via `compress.gsa` with `Accept-Encoding`/`Vary` negotiation
+/// - `BearerAuthLayer`: HMAC-SHA256 bearer token verification via `crypto.gsa` + `constantTimeEq`
+/// - `LoggerLayer`: structured access logging (stdout or `Send`-safe sink)
+
+use std.str.{intToStr, strContains}
+use std.sync.{AtomicInt, atomicNew, atomicAdd}
+use compress.{Bytes as CompBytes, MkBytes as CompMkBytes, bytesFromString, gzipCompressLevel}
+use crypto.{hmacSha256Hex, constantTimeEq, base64UrlEncodeNoPad, base64UrlDecode}
+use web.core.{
+    Method, Options, Request, Response, ResponseBody,
+    BodyEmpty, BodyText, BodyBytes,
+    ApiError, Unauthorized,
+    Layer, IntoResponse, intoResponse,
+    headersGet, headersHas, headersSet,
+    methodToString, requestExtension, requestSetExtension, requestSetHeader,
+    responseEmpty, responseSetHeader,
+}
+use web.proto.{asciiLower, isValidHeaderValue, trimOws}
+
+// ============================================================================
+// 1. CorsLayer
+// ============================================================================
+
+/// Cross-Origin Resource Sharing (CORS) middleware layer.
+pub data CorsLayer {
+    CorsLayer {
+        allowOrigin: String,
+        allowMethods: String,
+        allowHeaders: String,
+        exposeHeaders: String,
+        allowCredentials: Bool,
+        maxAgeSeconds: Int,
+    }
+}
+
+/// Permissive default `CorsLayer` (`*`, standard REST methods, `Content-Type, Authorization`).
+pub def corsLayerDefault(): CorsLayer = CorsLayer {
+    allowOrigin: "*",
+    allowMethods: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
+    allowHeaders: "content-type, authorization, x-request-id",
+    exposeHeaders: "x-request-id",
+    allowCredentials: false,
+    maxAgeSeconds: 600,
+}
+
+/// Restrictive `CorsLayer` allowing a single explicit `origin` with credentials.
+pub def corsLayerAllowOrigin(origin: String): CorsLayer = CorsLayer {
+    allowOrigin: origin,
+    allowMethods: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
+    allowHeaders: "content-type, authorization, x-request-id",
+    exposeHeaders: "x-request-id",
+    allowCredentials: true,
+    maxAgeSeconds: 600,
+}
+
+def appendVary(resp: Response, token: String): Response =
+    match headersGet(resp.headers, "vary") {
+        None -> responseSetHeader(resp, "vary", token),
+        Some(existing) ->
+            if (strContains(asciiLower(existing), asciiLower(token))) resp
+            else responseSetHeader(resp, "vary", existing + ", " + token),
+    }
+
+def applyCorsHeaders(cfg: CorsLayer, resp: Response): Response = {
+    let r1 = responseSetHeader(resp, "access-control-allow-origin", cfg.allowOrigin);
+    let r2 = if (cfg.allowOrigin != "*") appendVary(r1, "Origin") else r1;
+    let r3 = if (strLen(cfg.exposeHeaders) > 0) {
+        responseSetHeader(r2, "access-control-expose-headers", cfg.exposeHeaders)
+    } else {
+        r2
+    };
+    if (cfg.allowCredentials) {
+        responseSetHeader(r3, "access-control-allow-credentials", "true")
+    } else {
+        r3
+    }
+}
+
+pub instance Layer CorsLayer s {
+    def applyLayer(cfg: CorsLayer, next) = (req: Request, st) -> {
+        let isPreflight = req.parts.method == Options
+            && headersHas(req.parts.headers, "origin")
+            && headersHas(req.parts.headers, "access-control-request-method");
+        if (isPreflight) {
+            let r0 = responseEmpty(204);
+            let r1 = applyCorsHeaders(cfg, r0);
+            let r2 = responseSetHeader(r1, "access-control-allow-methods", cfg.allowMethods);
+            let r3 = responseSetHeader(r2, "access-control-allow-headers", cfg.allowHeaders);
+            if (cfg.maxAgeSeconds > 0) {
+                responseSetHeader(r3, "access-control-max-age", intToStr(cfg.maxAgeSeconds))
+            } else {
+                r3
+            }
+        } else {
+            let resp = next(req, st);
+            applyCorsHeaders(cfg, resp)
+        }
+    }
+}
+
+// ============================================================================
+// 2. RequestIdLayer (Pure Cross-Target Atomic Counter; see `web.request_id` for UUID v7)
+// ============================================================================
+
+/// Cross-target (`native` / `wasm-gc` / `js`), `Send`-safe request ID middleware layer.
+///
+/// Reuses a valid incoming `x-request-id` header (up to 128 safe bytes) or generates
+/// a fresh monotonic ID, attaching it to request extensions (`"request_id"`),
+/// request headers, and response headers.
+///
+/// For RFC 9562 UUID v7 IDs backed by `uuid.gsa`, use `web.request_id.UuidV7RequestIdLayer`.
+pub data RequestIdLayer {
+    RequestIdLayer {
+        headerName: String,
+        prefix: String,
+        counter: AtomicInt,
+    }
+}
+
+/// Construct a cross-target (`native` / `wasm-gc` / `js`), `Send`-safe monotonic request-id layer.
+pub def requestIdLayerCounter(prefix: String): RequestIdLayer = RequestIdLayer {
+    headerName: "x-request-id",
+    prefix: prefix,
+    counter: atomicNew(0),
+}
+
+/// Shared helper to validate/propagate an incoming request ID or invoke `genId`.
+pub def applyRequestIdHeader(
+    headerName: String,
+    req: Request,
+    genId: () -> String,
+    next: (Request, s) -> Response,
+    st: s,
+): Response = {
+    let hdrName = asciiLower(headerName);
+    let reqId = match headersGet(req.parts.headers, hdrName) {
+        Some(existing) if (strLen(existing) > 0 && strLen(existing) <= 128 && isValidHeaderValue(existing)) -> existing,
+        _ -> genId(),
+    };
+    let req1 = requestSetExtension(requestSetHeader(req, hdrName, reqId), "request_id", reqId);
+    let resp = next(req1, st);
+    responseSetHeader(resp, hdrName, reqId)
+}
+
+pub instance Layer RequestIdLayer s {
+    def applyLayer(cfg: RequestIdLayer, next) = (req: Request, st) ->
+        applyRequestIdHeader(
+            cfg.headerName,
+            req,
+            () -> {
+                let seq = atomicAdd(cfg.counter, 1) + 1;
+                cfg.prefix + "-" + intToStr(seq)
+            },
+            next,
+            st,
+        )
+}
+
+// ============================================================================
+// 3. GzipLayer (`compress.gsa` RFC 1952 gzip + Accept-Encoding/Vary)
+// ============================================================================
+
+/// Automatic RFC 1952 gzip response compression middleware powered by `compress.gsa`.
+pub data GzipLayer {
+    GzipLayer {
+        minBytes: Int,
+        level: Int,
+    }
+}
+
+/// Default `GzipLayer` (compresses responses >= 256 bytes at RFC 1952 level 6).
+pub def gzipLayerDefault(): GzipLayer = GzipLayer { minBytes: 256, level: 6 }
+
+/// Custom `GzipLayer` with explicit `minBytes` threshold and compression `level` (`0..9`).
+pub def gzipLayer(minBytes: Int, level: Int): GzipLayer = GzipLayer {
+    minBytes: minBytes,
+    level: level,
+}
+
+def acceptsGzip(acceptEncoding: String): Bool = {
+    let lower = asciiLower(acceptEncoding);
+    let n = strLen(lower);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !@found) {
+        let start = @i;
+        let comma = cell start;
+        while (@comma < n && strByteAt(lower, @comma) != 44) {
+            comma <- @comma + 1
+        };
+        let endIdx = @comma;
+        let item = trimOws(strSlice(lower, start, endIdx));
+        let semi = cell 0;
+        let inLen = strLen(item);
+        while (@semi < inLen && strByteAt(item, @semi) != 59) {
+            semi <- @semi + 1
+        };
+        let coding = trimOws(strSlice(item, 0, @semi));
+        if (coding == "gzip") {
+            let params = if (@semi < inLen) trimOws(strSlice(item, @semi + 1, inLen)) else "";
+            if (params != "q=0" && params != "q=0.0" && params != "q=0.00" && params != "q=0.000") {
+                found <- true
+            } else ()
+        } else ();
+        i <- if (endIdx < n) endIdx + 1 else n
+    };
+    @found
+}
+
+def immBytesToCompBytes(bs: ImmArray Int): CompBytes = CompMkBytes(bs, immArrayLen(bs))
+
+def compBytesToImmArray(cb: CompBytes): ImmArray Int = match cb {
+    CompMkBytes(arr, n) ->
+        if (immArrayLen(arr) == n) {
+            arr
+        } else {
+            let out = arrayNew(n, 0);
+            let i = cell 0;
+            while (@i < n) {
+                arraySet(out, @i, immArrayGet(arr, @i) & 255);
+                i <- @i + 1
+            };
+            arrayFreeze(out)
+        },
+}
+
+pub instance Layer GzipLayer s {
+    def applyLayer(cfg: GzipLayer, next) = (req: Request, st) -> {
+        let resp: Response = next(req, st);
+        if (headersHas(resp.headers, "content-encoding")) {
+            resp
+        } else {
+            let clientAccepts = match headersGet(req.parts.headers, "accept-encoding") {
+                Some(ae) -> acceptsGzip(ae),
+                None -> false,
+            };
+            match resp.body {
+                BodyText(s) -> {
+                    let respVary = appendVary(resp, "Accept-Encoding");
+                    if (!clientAccepts || strLen(s) < cfg.minBytes) {
+                        respVary
+                    } else {
+                        match gzipCompressLevel(bytesFromString(s), cfg.level) {
+                            Err(_) -> respVary,
+                            Ok(gz) -> {
+                                let gzArr = compBytesToImmArray(gz);
+                                let h1 = headersSet(respVary.headers, "content-encoding", "gzip");
+                                let h2 = headersSet(h1, "content-length", intToStr(immArrayLen(gzArr)));
+                                Response {
+                                    status: respVary.status,
+                                    headers: h2,
+                                    body: BodyBytes(gzArr),
+                                }
+                            },
+                        }
+                    }
+                },
+                BodyBytes(bs) -> {
+                    let respVary = appendVary(resp, "Accept-Encoding");
+                    if (!clientAccepts || immArrayLen(bs) < cfg.minBytes) {
+                        respVary
+                    } else {
+                        match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
+                            Err(_) -> respVary,
+                            Ok(gz) -> {
+                                let gzArr = compBytesToImmArray(gz);
+                                let h1 = headersSet(respVary.headers, "content-encoding", "gzip");
+                                let h2 = headersSet(h1, "content-length", intToStr(immArrayLen(gzArr)));
+                                Response {
+                                    status: respVary.status,
+                                    headers: h2,
+                                    body: BodyBytes(gzArr),
+                                }
+                            },
+                        }
+                    }
+                },
+                _ -> resp,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. BearerAuthLayer (`crypto.gsa` HMAC-SHA256 + `constantTimeEq`)
+// ============================================================================
+
+/// Issue an HMAC-SHA256 signed bearer token (`<base64url(subject)>.<hmac_sha256_hex>`).
+pub def signBearerToken(secret: String, subject: String): String = {
+    let payload = base64UrlEncodeNoPad(subject);
+    let mac = hmacSha256Hex(secret, payload);
+    payload + "." + mac
+}
+
+/// Verify an HMAC-SHA256 signed bearer token using `crypto.constantTimeEq`,
+/// returning `Ok(subject)` on valid signature or `Err(reason)` otherwise.
+pub def verifyBearerToken(secret: String, token: String): Result String String = {
+    let n = strLen(token);
+    let dot = cellNew(-1);
+    let i = cell 0;
+    while (@i < n && @dot < 0) {
+        if (strByteAt(token, @i) == 46) {
+            dot <- @i
+        } else ();
+        i <- @i + 1
+    };
+    let d = @dot;
+    if (d <= 0 || d >= n - 1) {
+        Err("malformed bearer token")
+    } else {
+        let payload = strSlice(token, 0, d);
+        let sigHex = strSlice(token, d + 1, n);
+        let expected = hmacSha256Hex(secret, payload);
+        if (!constantTimeEq(asciiLower(sigHex), expected)) {
+            Err("invalid bearer token signature")
+        } else {
+            match base64UrlDecode(payload) {
+                Ok(subject) -> Ok(subject),
+                Err(_) -> Err("invalid base64url payload in bearer token"),
+            }
+        }
+    }
+}
+
+/// `Send`-safe HMAC-SHA256 Bearer Authentication middleware powered by `crypto.gsa`.
+///
+/// Validates `Authorization: Bearer <token>` in constant time (`constantTimeEq`),
+/// short-circuits with `401 Unauthorized` + `WWW-Authenticate: Bearer` on failure,
+/// and attaches `"auth_subject"` to request extensions on success.
+pub data BearerAuthLayer {
+    BearerAuthLayer {
+        realm: String,
+        secret: String,
+    }
+}
+
+/// Construct a `BearerAuthLayer` verifying HMAC-SHA256 tokens signed with `secret`.
+pub def bearerAuthLayer(secret: String): BearerAuthLayer = BearerAuthLayer {
+    realm: "api",
+    secret: secret,
+}
+
+/// Construct a `BearerAuthLayer` with an explicit authentication `realm` and HMAC `secret`.
+pub def bearerAuthLayerWithRealm(realm: String, secret: String): BearerAuthLayer =
+    BearerAuthLayer { realm: realm, secret: secret }
+
+def unauthorizedChallenge(realm: String, msg: String): Response =
+    responseSetHeader(intoResponse(Unauthorized(msg)), "www-authenticate", "Bearer realm=\"" + realm + "\"")
+
+pub instance Layer BearerAuthLayer s {
+    def applyLayer(cfg: BearerAuthLayer, next) = (req: Request, st) ->
+        match headersGet(req.parts.headers, "authorization") {
+            None -> unauthorizedChallenge(cfg.realm, "missing Authorization header"),
+            Some(raw) -> {
+                let trimmed = trimOws(raw);
+                if (strLen(trimmed) > 7 && asciiLower(strSlice(trimmed, 0, 7)) == "bearer ") {
+                    let tok = trimOws(strSlice(trimmed, 7, strLen(trimmed)));
+                    match verifyBearerToken(cfg.secret, tok) {
+                        Ok(subject) -> next(requestSetExtension(req, "auth_subject", subject), st),
+                        Err(reason) -> unauthorizedChallenge(cfg.realm, reason),
+                    }
+                } else {
+                    unauthorizedChallenge(cfg.realm, "expected Authorization: Bearer <token>")
+                }
+            },
+        }
+}
+
+// ============================================================================
+// 5. LoggerLayer
+// ============================================================================
+
+/// `Send`-safe structured access-log middleware layer (`LoggerStdout` or `LoggerSilent`).
+/// For custom in-memory log collection in tests, see `CallbackLoggerLayer`.
+pub data LoggerLayer {
+    LoggerStdout { prefix: String },
+    LoggerSilent,
+}
+
+/// Construct a `LoggerLayer` writing formatted access log lines to stdout (`printLn`).
+pub def loggerLayerStdout(): LoggerLayer = LoggerStdout { prefix: "" }
+
+/// Construct a `LoggerLayer` writing prefixed access log lines to stdout (`printLn`).
+pub def loggerLayerPrefixed(prefix: String): LoggerLayer = LoggerStdout { prefix: prefix }
+
+/// Format a structured HTTP access log line (`<METHOD> <PATH> -> <STATUS> [req_id=...]`).
+pub def formatAccessLog(req: Request, resp: Response): String = {
+    let reqIdPart = match requestExtension(req.parts, "request_id") {
+        Some(id) -> " req_id=" + id,
+        None -> match headersGet(resp.headers, "x-request-id") {
+            Some(id) -> " req_id=" + id,
+            None -> "",
+        },
+    };
+    methodToString(req.parts.method)
+        + " "
+        + req.parts.path
+        + " -> "
+        + intToStr(resp.status)
+        + reqIdPart
+}
+
+pub instance Layer LoggerLayer s {
+    def applyLayer(cfg: LoggerLayer, next) = (req: Request, st) -> {
+        let resp: Response = next(req, st);
+        match cfg {
+            LoggerStdout { prefix } ->
+                if (strLen(prefix) > 0) printLn(prefix + " " + formatAccessLog(req, resp))
+                else printLn(formatAccessLog(req, resp)),
+            LoggerSilent -> (),
+        };
+        resp
+    }
+}
+
+/// Local callback-based access logger layer (for custom sinks and in-memory test capture).
+pub data CallbackLoggerLayer {
+    CallbackLoggerLayer { sink: (String) -> Void }
+}
+
+/// Construct a `CallbackLoggerLayer` forwarding formatted log lines to `sink`.
+pub def loggerLayer(sink: (String) -> Void): CallbackLoggerLayer = CallbackLoggerLayer { sink: sink }
+
+pub instance Layer CallbackLoggerLayer s {
+    def applyLayer(cfg: CallbackLoggerLayer, next) = (req: Request, st) -> {
+        let resp: Response = next(req, st);
+        cfg.sink(formatAccessLog(req, resp));
+        resp
+    }
+}

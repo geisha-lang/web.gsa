@@ -1,0 +1,17 @@
+name = "web"
+version = "0.1.0"
+src_dir = "src"
+tests = [
+    "tests/test_proto_path.gsa",
+    "tests/test_core_router.gsa",
+    "tests/test_layer_worker.gsa",
+    "tests/test_server.gsa",
+]
+
+[deps]
+json = { git = "github.com/geisha-lang/json.gsa", version = "0.1.0" }
+cloudflare = { git = "github.com/geisha-lang/cloudflare.gsa", version = "0.1.0" }
+compress = { git = "github.com/geisha-lang/compress.gsa", version = "0.1.0" }
+uuid = { git = "github.com/geisha-lang/uuid.gsa", version = "0.1.0" }
+crypto = { git = "github.com/geisha-lang/crypto.gsa", version = "0.1.0" }
+net = { git = "github.com/geisha-lang/net.gsa", version = "0.1.0" }

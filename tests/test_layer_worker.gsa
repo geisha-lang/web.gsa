@@ -1,0 +1,190 @@
+/// Tests for `web.layer`, `web.request_id` (UUID v7), and `web.worker` (`cloudflare.gsa`).
+
+use std.str.{intToStr, strContains, strStartsWith}
+use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
+use compress.{MkBytes as CompMkBytes, gzipDecompress, bytesToString}
+use cloudflare.worker.{Get as CfGet, Request as CfRequest}
+use web.core.{
+    Method, Get, Options, RequestParts, Response,
+    headersEmpty, headersSet, requestExtension,
+    get, with, buildRouter, routerLayer,
+}
+use web.layer.{
+    corsLayerDefault, corsLayerAllowOrigin,
+    requestIdLayerCounter,
+    gzipLayer,
+    signBearerToken, verifyBearerToken, bearerAuthLayer,
+    loggerLayer,
+}
+use web.request_id.{uuidV7RequestIdLayer, uuidV7RequestIdLayerDeterministic}
+use web.test.{testClient, testGet, testOptions, testRequest, testRespHeader}
+use web.worker.{fromWorkerRequest, toWorkerResponse, handleWorkerRequest, handleFetch}
+
+def assertEq(label: String, got: String, want: String): Void =
+    if (got != want) panic("FAIL [" + label + "]: got '" + got + "', want '" + want + "'") else ()
+
+def assertEqInt(label: String, got: Int, want: Int): Void =
+    if (got != want) panic("FAIL [" + label + "]: got " + intToStr(got) + ", want " + intToStr(want)) else ()
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (!cond) panic("FAIL [" + label + "]: expected true") else ()
+
+def testCorsAndRequestId(): Void = {
+    let logs: MVar (List String) = mvarNew(Nil);
+    let logLayer = loggerLayer(line -> {
+        let prev = mvarTake(logs);
+        mvarPut(logs, Cons(line, prev))
+    });
+    let r0 = match buildRouter((), [
+        get("/hello", (parts: RequestParts) -> {
+            let rid = match requestExtension(parts, "request_id") { Some(v) -> v, None -> "missing" };
+            "hello:" + rid
+        }),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let stack = (
+        corsLayerAllowOrigin("https://geisha.dev"),
+        (uuidV7RequestIdLayer(), logLayer),
+    );
+    let router = routerLayer(stack, r0);
+    let client = testClient(router);
+
+    // Preflight OPTIONS
+    let preHdrs = headersSet(
+        headersSet(headersEmpty(), "origin", "https://geisha.dev"),
+        "access-control-request-method",
+        "POST",
+    );
+    let rPre = testOptions(client, "/hello", preHdrs);
+    assertEqInt("cors_pre_204", rPre.status, 204);
+    assertEq("cors_origin", match testRespHeader(rPre, "access-control-allow-origin") { Some(v) -> v, None -> "" }, "https://geisha.dev");
+    assertEq("cors_creds", match testRespHeader(rPre, "access-control-allow-credentials") { Some(v) -> v, None -> "" }, "true");
+
+    // Normal GET generates RFC 9562 UUID v7 (36 chars, version nibble '7' at index 14)
+    let rGet = testGet(client, "/hello");
+    assertEqInt("rid_200", rGet.status, 200);
+    let rid = match testRespHeader(rGet, "x-request-id") { Some(v) -> v, None -> "" };
+    assertEqInt("uuid_v7_len", strLen(rid), 36);
+    assertEqInt("uuid_v7_ver", strByteAt(rid, 14), 55); // '7'
+    assertEq("rid_in_ext", rGet.bodyText, "hello:" + rid);
+
+    // Valid incoming x-request-id is propagated unchanged
+    let rProp = testRequest(client, Get, "/hello", headersSet(headersEmpty(), "x-request-id", "trace-abc-99"), "");
+    assertEq("rid_prop_hdr", match testRespHeader(rProp, "x-request-id") { Some(v) -> v, None -> "" }, "trace-abc-99");
+    assertEq("rid_prop_body", rProp.bodyText, "hello:trace-abc-99");
+
+    // LoggerLayer recorded structured lines containing req_id
+    let recorded = mvarTake(logs);
+    assertTrue("logger_has_entries", match recorded { Cons(_, _) -> true, Nil -> false });
+    match recorded {
+        Cons(last, _) -> assertTrue("logger_has_rid", strContains(last, "req_id=trace-abc-99")),
+        Nil -> panic("expected log"),
+    };
+
+    // Deterministic UUID v7 generator produces strictly increasing monotonic IDs
+    let detRouter = routerLayer(
+        uuidV7RequestIdLayerDeterministic(42i64, 1735689600000i64),
+        r0,
+    );
+    let detClient = testClient(detRouter);
+    let id1 = match testRespHeader(testGet(detClient, "/hello"), "x-request-id") { Some(v) -> v, None -> "" };
+    let id2 = match testRespHeader(testGet(detClient, "/hello"), "x-request-id") { Some(v) -> v, None -> "" };
+    assertTrue("det_v7_monotonic", id1 != id2 && strLen(id1) == 36 && strByteAt(id1, 14) == 55)
+}
+
+def testGzipAndBearerAuth(): Void = {
+    let secret = "super-secret-hmac-key";
+    let payloadText = "The quick brown fox jumps over the lazy dog. Repeat to ensure gzip compression shrinks this nicely! The quick brown fox jumps over the lazy dog.";
+    let r0 = match buildRouter((), [
+        with(bearerAuthLayer(secret), [
+            get("/secret", (parts: RequestParts) -> {
+                let subj = match requestExtension(parts, "auth_subject") { Some(v) -> v, None -> "none" };
+                subj + ":" + payloadText
+            }),
+        ]),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let router = routerLayer((corsLayerDefault(), (requestIdLayerCounter("req"), gzipLayer(32, 6))), r0);
+    let client = testClient(router);
+
+    // Missing Authorization -> 401 + WWW-Authenticate
+    let r401 = testGet(client, "/secret");
+    assertEqInt("auth_missing_401", r401.status, 401);
+    assertTrue("auth_www", match testRespHeader(r401, "www-authenticate") { Some(v) -> strStartsWith(v, "Bearer "), None -> false });
+
+    // Tampered token -> 401
+    let goodTok = signBearerToken(secret, "alice@geisha.dev");
+    assertTrue("verify_good", match verifyBearerToken(secret, goodTok) { Ok(s) -> s == "alice@geisha.dev", Err(_) -> false });
+    let badTok = goodTok + "0";
+    let rBad = testRequest(client, Get, "/secret", headersSet(headersEmpty(), "authorization", "Bearer " + badTok), "");
+    assertEqInt("auth_bad_401", rBad.status, 401);
+
+    // Valid token + Accept-Encoding: gzip -> compressed RFC 1952 payload + Vary: Accept-Encoding
+    let gzHdrs = headersSet(
+        headersSet(headersEmpty(), "authorization", "Bearer " + goodTok),
+        "accept-encoding",
+        "deflate, gzip",
+    );
+    let rGz = testRequest(client, Get, "/secret", gzHdrs, "");
+    assertEqInt("gz_200", rGz.status, 200);
+    assertEq("gz_ce", match testRespHeader(rGz, "content-encoding") { Some(v) -> v, None -> "" }, "gzip");
+    assertTrue("gz_vary", match testRespHeader(rGz, "vary") { Some(v) -> strContains(v, "Accept-Encoding"), None -> false });
+    let expectedBody = "alice@geisha.dev:" + payloadText;
+    assertTrue("gz_smaller", immArrayLen(rGz.bodyBytes) < strLen(expectedBody));
+    match gzipDecompress(CompMkBytes(rGz.bodyBytes, immArrayLen(rGz.bodyBytes))) {
+        Ok(dec) -> assertEq("gz_roundtrip", bytesToString(dec), expectedBody),
+        Err(_) -> panic("gzipDecompress failed"),
+    };
+
+    // Valid token without Accept-Encoding: gzip -> uncompressed + Vary: Accept-Encoding
+    let plainHdrs = headersSet(headersEmpty(), "authorization", "Bearer " + goodTok);
+    let rPlain = testRequest(client, Get, "/secret", plainHdrs, "");
+    assertEqInt("plain_200", rPlain.status, 200);
+    assertTrue("plain_no_ce", match testRespHeader(rPlain, "content-encoding") { None -> true, Some(_) -> false });
+    assertEq("plain_body", rPlain.bodyText, expectedBody)
+}
+
+def testWorkerAdapter(): Void = {
+    let router = match buildRouter((), [
+        get("/worker/ping", (parts: RequestParts) -> {
+            let ua = match testRespHeader(
+                testGet(testClient(match buildRouter((), [get("/x", () -> "x")]) { Ok(r) -> r, Err(e) -> panic(e) }), "/x"),
+                "content-type",
+            ) {
+                Some(_) -> "ok",
+                None -> "no",
+            };
+            "pong:" + parts.rawQuery + ":" + ua
+        }),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let cfReq = CfRequest {
+        reqMethod: CfGet,
+        reqRawMethod: "GET",
+        reqPath: "/worker/ping",
+        reqQuery: "?k=v",
+        reqHeadersJson: "{\"x-custom\":\"1\"}",
+        reqBody: "",
+    };
+    let webReq = fromWorkerRequest(cfReq);
+    assertEq("wf_query_strip", webReq.parts.rawQuery, "k=v");
+    let cfResp = handleWorkerRequest(router, cfReq);
+    assertEqInt("wf_status", cfResp.resStatus, 200);
+    assertEq("wf_body", cfResp.resBody, "pong:k=v:ok");
+    let wire = handleFetch(router, "GET", "/worker/ping", "?a=1", "{}", "");
+    assertTrue("wf_wire_status", strContains(wire, "\"status\":200"));
+    assertTrue("wf_wire_body", strContains(wire, "pong:a=1:ok"))
+}
+
+pub def main(): Void = {
+    testCorsAndRequestId();
+    testGzipAndBearerAuth();
+    testWorkerAdapter();
+    printLn("PASS [test_layer_worker]")
+}

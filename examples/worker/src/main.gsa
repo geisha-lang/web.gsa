@@ -1,0 +1,46 @@
+/// Cross-target (`wasm-gc` & `js`) Cloudflare Worker example powered by
+/// `web.core` + `web.layer` + `web.worker` (zero C / zero `sys.net` dependencies).
+
+use web.core.{
+    FromJson, ToJson, Path, Json,
+    get, post, buildRouter, routerLayer,
+}
+use web.layer.{corsLayerDefault, requestIdLayerCounter, gzipLayer}
+use web.worker.{handleFetch}
+
+pub data GreetReq : FromJson {
+    name: String,
+}
+
+pub data GreetResp : ToJson {
+    message: String,
+    target: String,
+}
+
+def helloHandler(Path(who): Path String): Json GreetResp =
+    Json(GreetResp { message: "hello, " + who, target: "worker" })
+
+def greetPostHandler(Json(req): Json GreetReq): Json GreetResp =
+    Json(GreetResp { message: "welcome, " + req.name, target: "worker" })
+
+/// Exported Worker `fetch` entrypoint invoked from JS / Cloudflare Workers host glue.
+pub def fetchEntry(
+    method: String,
+    path: String,
+    query: String,
+    headersJson: String,
+    body: String,
+): String = {
+    let base = match buildRouter((), [
+        get("/hello/:who", helloHandler),
+        post("/greet", greetPostHandler),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let app = routerLayer((corsLayerDefault(), (requestIdLayerCounter("edge"), gzipLayer(512, 6))), base);
+    handleFetch(app, method, path, query, headersJson, body)
+}
+
+pub def main(): Void =
+    printLn(fetchEntry("GET", "/hello/geisha", "", "{}", ""))

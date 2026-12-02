@@ -1,0 +1,415 @@
+/// Formally verified URL percent-decoding, path segmentation, and traversal-safe
+/// static file path normalization (`web.path`).
+///
+/// All kernels are marked `verified def` and statically proved by Z3 via `geisha verify`.
+
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.list.{listRev}
+use std.simd.{StrSpan, strSpan, spanFindByte}
+
+/// Helper wrapping SIMD `spanFindByte` with verified bounds `[start, n)`.
+verified def findByteBounded(sp: StrSpan, n: Int, start: Int, b: Int): Int
+    requires 0 <= start && start <= n
+    ensures res -> res == -1 || (start <= res && res < n)
+= {
+    if (start >= n) {
+        -1
+    } else {
+        let idx = spanFindByte(sp, start, b);
+        if (idx >= start && idx < n) idx else -1
+    }
+}
+
+/// Convert a single ASCII hexadecimal byte (`0-9`, `a-f`, `A-F`) into `0..15`,
+/// or `-1` if `b` is not a valid hex digit.
+pub verified def hexDigitVal(b: Int): Int
+    ensures res -> res >= -1 && res <= 15
+= if (b >= 48 && b <= 57) b - 48
+    else if (b >= 65 && b <= 70) b - 55
+    else if (b >= 97 && b <= 102) b - 87
+    else -1
+
+/// Percent-decode a URL component (RFC 3986 §2.1).
+///
+/// Rejects truncated `%` escapes, invalid hex digits, and NUL (`%00` or raw `0x00`)
+/// bytes to prevent NUL-byte path truncation attacks.
+pub verified def percentDecode(raw: String): Result String String = {
+    let n = strLen(raw);
+    let out = bufNew();
+    let i = cell 0;
+    let err: Cell (Option String) = cell None;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        decreases n - @i
+    {
+        let idx = @i;
+        let b = strByteAt(raw, idx);
+        if (b == 0) {
+            err <- Some("NUL byte not allowed in URL");
+            i <- n
+        } else if (b == 37) {
+            if (idx > n - 3) {
+                err <- Some("incomplete percent-encoding");
+                i <- n
+            } else {
+                let hi = hexDigitVal(strByteAt(raw, idx + 1));
+                let lo = hexDigitVal(strByteAt(raw, idx + 2));
+                if (hi < 0 || lo < 0) {
+                    err <- Some("invalid hex digit in percent-encoding");
+                    i <- n
+                } else {
+                    let decoded = hi * 16 + lo;
+                    if (decoded == 0) {
+                        err <- Some("NUL byte (%00) not allowed in URL");
+                        i <- n
+                    } else {
+                        bufPushByte(out, decoded);
+                        i <- idx + 3
+                    }
+                }
+            }
+        } else {
+            bufPushByte(out, b);
+            i <- idx + 1
+        }
+    };
+    match @err {
+        Some(msg) -> Err(msg),
+        None -> Ok(bufToString(out)),
+    }
+}
+
+/// Decode an `application/x-www-form-urlencoded` component where `+` maps to space (`0x20`)
+/// and `%XX` decodes to the corresponding byte (rejecting NUL bytes and malformed escapes).
+pub verified def formDecode(raw: String): Result String String = {
+    let n = strLen(raw);
+    let out = bufNew();
+    let i = cell 0;
+    let err: Cell (Option String) = cell None;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        decreases n - @i
+    {
+        let idx = @i;
+        let b = strByteAt(raw, idx);
+        if (b == 0) {
+            err <- Some("NUL byte not allowed in query");
+            i <- n
+        } else if (b == 43) {
+            bufPushByte(out, 32);
+            i <- idx + 1
+        } else if (b == 37) {
+            if (idx > n - 3) {
+                err <- Some("incomplete percent-encoding in query");
+                i <- n
+            } else {
+                let hi = hexDigitVal(strByteAt(raw, idx + 1));
+                let lo = hexDigitVal(strByteAt(raw, idx + 2));
+                if (hi < 0 || lo < 0) {
+                    err <- Some("invalid hex digit in query percent-encoding");
+                    i <- n
+                } else {
+                    let decoded = hi * 16 + lo;
+                    if (decoded == 0) {
+                        err <- Some("NUL byte (%00) not allowed in query");
+                        i <- n
+                    } else {
+                        bufPushByte(out, decoded);
+                        i <- idx + 3
+                    }
+                }
+            }
+        } else {
+            bufPushByte(out, b);
+            i <- idx + 1
+        }
+    };
+    match @err {
+        Some(msg) -> Err(msg),
+        None -> Ok(bufToString(out)),
+    }
+}
+
+/// Split a URL path into non-empty segments using SIMD byte scanning (`spanFindByte`).
+/// Leading, trailing, and repeated `/` delimiters are skipped.
+pub verified def splitPathSegments(path: String): List String = {
+    let sp = strSpan(path);
+    let n = strLen(path);
+    let i = cell 0;
+    let segs: Cell (List String) = cell Nil;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        decreases n - @i
+    {
+        let start = @i;
+        if (strByteAt(path, start) == 47) {
+            i <- start + 1
+        } else {
+            let nextSlash = findByteBounded(sp, n, start, 47);
+            let endIdx = if (nextSlash < 0) n else nextSlash;
+            if (endIdx > start) {
+                segs <- Cons(strSlice(path, start, endIdx), @segs);
+                i <- endIdx
+            } else {
+                i <- start + 1
+            }
+        }
+    };
+    listRev(@segs)
+}
+
+/// Pure specification predicate: true iff byte `b` is allowed inside a static path segment.
+pub verified def isSafePathByte(b: Int): Bool =
+    b >= 32 && b != 127 && b != 92
+
+/// Check whether a single path segment is strictly safe for static file resolution:
+/// non-empty, not `.` or `..`, and free of `/`, `\`, NUL, or ASCII control characters.
+pub verified def isSafePathSegment(seg: String): Bool
+    ensures res -> res ==> (
+        strLen(seg) > 0
+        && !(strLen(seg) == 1 && strByteAt(seg, 0) == 46)
+        && !(strLen(seg) == 2 && strByteAt(seg, 0) == 46 && strByteAt(seg, 1) == 46)
+        && (forall (k: Int) -> (0 <= k && k < strLen(seg)) ==> (
+            strByteAt(seg, k) >= 32
+            && strByteAt(seg, k) != 127
+            && strByteAt(seg, k) != 92
+            && strByteAt(seg, k) != 47
+        ))
+    )
+= {
+    let n = strLen(seg);
+    if (n == 0) {
+        false
+    } else if (n == 1 && strByteAt(seg, 0) == 46) {
+        false
+    } else if (n == 2 && strByteAt(seg, 0) == 46 && strByteAt(seg, 1) == 46) {
+        false
+    } else {
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i) ==> (
+                strByteAt(seg, k) >= 32
+                && strByteAt(seg, k) != 127
+                && strByteAt(seg, k) != 92
+                && strByteAt(seg, k) != 47
+            ))
+            decreases n - @i
+        {
+            let b = strByteAt(seg, @i);
+            if (b < 32 || b == 127 || b == 92 || b == 47) {
+                ok <- false;
+                i <- n
+            } else {
+                i <- @i + 1
+            }
+        };
+        @ok
+    }
+}
+
+/// Verified lemma: every byte in `rel` is printable ASCII and not `\`.
+pub verified def hasOnlySafePathBytes(rel: String): Bool
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
+        strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
+    ))
+= {
+    let n = strLen(rel);
+    let i = cell 0;
+    let ok = cell true;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i) ==> (
+            strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
+        ))
+        decreases n - @i
+    {
+        let idx = @i;
+        let b = strByteAt(rel, idx);
+        if (b < 32 || b == 127 || b == 92) {
+            ok <- false;
+            i <- n
+        } else {
+            i <- idx + 1
+        }
+    };
+    @ok
+}
+
+/// Verified lemma: `rel` contains no adjacent `//` empty path segment.
+pub verified def hasNoDoubleSlash(rel: String): Bool
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
+= {
+    let n = strLen(rel);
+    let i = cell 0;
+    let ok = cell true;
+    while (@i < n - 1)
+        invariant 0 <= @i && (@i == 0 || @i <= n - 1)
+        invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
+        decreases n - @i
+    {
+        let idx = @i;
+        if (strByteAt(rel, idx) == 47 && strByteAt(rel, idx + 1) == 47) {
+            ok <- false;
+            i <- n - 1
+        } else {
+            i <- idx + 1
+        }
+    };
+    @ok
+}
+
+/// Pure predicate: true iff index `k` in `rel` begins a standalone `..` traversal segment.
+pub verified def isDotDotAt(rel: String, k: Int): Bool
+    requires 0 <= k && k < strLen(rel) - 1
+= strByteAt(rel, k) == 46
+    && strByteAt(rel, k + 1) == 46
+    && (k == 0 || strByteAt(rel, k - 1) == 47)
+    && (k == strLen(rel) - 2 || strByteAt(rel, k + 2) == 47)
+
+/// Verified lemma: `rel` contains no standalone `.` or `..` traversal segment.
+pub verified def hasNoTraversalSeg(rel: String): Bool
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k))
+= {
+    let n = strLen(rel);
+    let i = cell 0;
+    let ok = cell true;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i && k < n - 1) ==> !isDotDotAt(rel, k))
+        decreases n - @i
+    {
+        let idx = @i;
+        let isDot = strByteAt(rel, idx) == 46
+            && (idx == 0 || strByteAt(rel, idx - 1) == 47)
+            && (idx == n - 1 || strByteAt(rel, idx + 1) == 47);
+        let isDotDot = idx < n - 1 && isDotDotAt(rel, idx);
+        if (isDot || isDotDot) {
+            ok <- false;
+            i <- n
+        } else {
+            i <- idx + 1
+        }
+    };
+    @ok
+}
+
+/// Statically verified safety certificate for a normalized relative static path:
+/// proved by Z3 to guarantee no leading/trailing `/`, no `//`, no `\` or NUL/control
+/// bytes, and no `.` or `..` path-traversal segments anywhere in `rel`.
+pub verified def isSafeRelPath(rel: String): Bool
+    ensures res -> res ==> (
+        (strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47))
+        && (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
+            strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
+        ))
+        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
+        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k))
+    )
+= {
+    let n = strLen(rel);
+    if (n == 0) {
+        true
+    } else if (strByteAt(rel, 0) == 47 || strByteAt(rel, n - 1) == 47) {
+        false
+    } else {
+        hasOnlySafePathBytes(rel) && hasNoDoubleSlash(rel) && hasNoTraversalSeg(rel)
+    }
+}
+
+/// Normalize a raw URL request path into a traversal-free relative static path.
+///
+/// Percent-decodes the path (rejecting `%00`), splits segments via SIMD `spanFindByte`,
+/// rejects any `.` / `..` / `\` / control byte segment, and verifies the final result
+/// with the Z3-proved `isSafeRelPath` certificate.
+pub verified def normalizeStaticRelPath(rawPath: String): Result String String =
+    match percentDecode(rawPath) {
+        Err(e) -> Err(e),
+        Ok(decoded) -> {
+            let sp = strSpan(decoded);
+            let n = strLen(decoded);
+            let out = bufNew();
+            let first = cell true;
+            let err: Cell (Option String) = cell None;
+            let i = cell 0;
+            while (@i < n)
+                invariant 0 <= @i && @i <= n
+                decreases n - @i
+            {
+                let start = @i;
+                let b0 = strByteAt(decoded, start);
+                if (b0 == 47) {
+                    i <- start + 1
+                } else if (b0 == 92) {
+                    err <- Some("backslash not allowed in static path");
+                    i <- n
+                } else {
+                    let nextSlash = findByteBounded(sp, n, start, 47);
+                    let endIdx = if (nextSlash < 0) n else nextSlash;
+                    if (endIdx <= start) {
+                        i <- start + 1
+                    } else {
+                        let seg = strSlice(decoded, start, endIdx);
+                        if (!isSafePathSegment(seg)) {
+                            err <- Some("unsafe path segment rejected: " + seg);
+                            i <- n
+                        } else {
+                            if (!@first) {
+                                bufPushByte(out, 47)
+                            } else {
+                                first <- false
+                            };
+                            bufPushStr(out, seg);
+                            i <- endIdx
+                        }
+                    }
+                }
+            };
+            match @err {
+                Some(msg) -> Err(msg),
+                None -> {
+                    let rel = bufToString(out);
+                    if (isSafeRelPath(rel)) Ok(rel)
+                    else Err("normalized path failed safety check")
+                },
+            }
+        },
+    }
+
+/// Strip trailing `/` bytes from a non-empty root directory path (preserving `"/"`).
+pub verified def trimTrailingSlashes(dir: String): String
+    requires strLen(dir) > 0
+    ensures res -> strLen(res) > 0 && strLen(res) <= strLen(dir)
+= {
+    let n = strLen(dir);
+    let end = cell n;
+    while (@end > 1 && strByteAt(dir, @end - 1) == 47)
+        invariant 1 <= @end && @end <= n
+        decreases @ end - 1
+    {
+        end <- @end - 1
+    };
+    strSlice(dir, 0, @end)
+}
+
+/// Resolve a raw HTTP request path strictly within `rootDir`.
+///
+/// If the normalized relative path is empty (e.g. `"/"`), appends `defaultFile`
+/// (validated via `isSafePathSegment`, e.g. `"index.html"`).
+/// Guarantees the resolved path stays strictly inside `rootDir` with no `..` traversal.
+pub verified def resolveStaticPath(rootDir: String, rawPath: String, defaultFile: String): Result String String
+    requires strLen(rootDir) > 0
+= if (!isSafePathSegment(defaultFile)) {
+    Err("invalid default static filename")
+} else {
+    let base = trimTrailingSlashes(rootDir);
+    match normalizeStaticRelPath(rawPath) {
+        Err(e) -> Err(e),
+        Ok(rel) -> {
+            let suffix = if (strLen(rel) == 0) defaultFile else rel;
+            if (base == "/") Ok("/" + suffix)
+            else Ok(base + "/" + suffix)
+        },
+    }
+}

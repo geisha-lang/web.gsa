@@ -1,0 +1,119 @@
+/// Zero-C Cloudflare Workers runtime adapter (`web.worker`) built on `cloudflare.gsa`.
+///
+/// Compiles cleanly to `--target wasm-gc` and `--target js` alongside `web.core` and `web.layer`.
+
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{Value, VStr, VObj}
+use json.{parse as jsonParse}
+use cloudflare.worker.{
+    Method as CfMethod,
+    Get as CfGet,
+    Post as CfPost,
+    Put as CfPut,
+    Delete as CfDelete,
+    Patch as CfPatch,
+    Head as CfHead,
+    Options as CfOptions,
+    Other as CfOther,
+    Request as CfRequest,
+    Response as CfResponse,
+    dispatchFetch,
+}
+use web.core.{
+    Method, Get, Post, Put, Delete, Patch, Head, Options, Other,
+    Headers, Request, Response, ResponseBody,
+    BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
+    Service, call,
+    headersEmpty, headersAppend, headersToList,
+    requestNew, immBytesToString,
+}
+
+/// Convert a `cloudflare.worker.Method` into a `web.core.Method`.
+pub def fromWorkerMethod(m: CfMethod): Method = match m {
+    CfGet -> Get,
+    CfPost -> Post,
+    CfPut -> Put,
+    CfDelete -> Delete,
+    CfPatch -> Patch,
+    CfHead -> Head,
+    CfOptions -> Options,
+    CfOther(s) -> Other(s),
+}
+
+def parseWorkerHeadersJson(headersJson: String): Headers =
+    match jsonParse(headersJson) {
+        Ok(VObj(fs)) -> {
+            let cur = cell fs;
+            let hdrs = cell headersEmpty();
+            while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons((k, v), rest) -> {
+                        cur <- rest;
+                        match v {
+                            VStr(s) -> hdrs <- headersAppend(@hdrs, k, s),
+                            _ -> (),
+                        }
+                    },
+                }
+            };
+            @hdrs
+        },
+        _ -> headersEmpty(),
+    }
+
+/// Convert a `cloudflare.worker.Request` into a `web.core.Request`.
+pub def fromWorkerRequest(cfReq: CfRequest): Request = {
+    let hdrs = parseWorkerHeadersJson(cfReq.reqHeadersJson);
+    let q = if (strLen(cfReq.reqQuery) > 0 && strByteAt(cfReq.reqQuery, 0) == 63) {
+        strSlice(cfReq.reqQuery, 1, strLen(cfReq.reqQuery))
+    } else {
+        cfReq.reqQuery
+    };
+    requestNew(fromWorkerMethod(cfReq.reqMethod), cfReq.reqPath, q, hdrs, cfReq.reqBody)
+}
+
+/// Convert a `web.core.Response` into a `cloudflare.worker.Response`.
+pub def toWorkerResponse(resp: Response): CfResponse = {
+    let bodyStr = match resp.body {
+        BodyEmpty -> "",
+        BodyText(s) -> s,
+        BodyBytes(bs) -> immBytesToString(bs),
+        BodyFile { path: _, offset: _, length: _ } -> "",
+        BodyStream { nextChunk } -> {
+            let out = bufNew();
+            let done = cell false;
+            while (!@done) {
+                match nextChunk() {
+                    Some(chunk) -> bufPushStr(out, chunk),
+                    None -> done <- true,
+                }
+            };
+            bufToString(out)
+        },
+        BodyUpgrade { acceptKey: _, protocol: _, onUpgrade: _ } -> "",
+    };
+    CfResponse {
+        resStatus: resp.status,
+        resHeaders: headersToList(resp.headers),
+        resBody: bodyStr,
+    }
+}
+
+/// Dispatch a `cloudflare.worker.Request` through any `Service svc Request Response` (e.g. `Router s`).
+pub def (Service svc Request Response) => handleWorkerRequest(svc: svc, cfReq: CfRequest): CfResponse =
+    toWorkerResponse(call(svc, fromWorkerRequest(cfReq)))
+
+/// Cloudflare Workers `fetch` entry-point bridge compatible with `cloudflare.gsa`'s `js/worker.mjs`.
+///
+/// Accepts the raw wire parameters `(method, path, query, headersJson, body)`, dispatches through
+/// `svc` via `Service.call`, and returns the wire-encoded JSON response string.
+pub def (Service svc Request Response) => handleFetch(
+    svc: svc,
+    method: String,
+    path: String,
+    query: String,
+    headersJson: String,
+    body: String,
+): String =
+    dispatchFetch(method, path, query, headersJson, body, cfReq -> handleWorkerRequest(svc, cfReq))

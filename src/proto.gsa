@@ -1,0 +1,711 @@
+/// Formally verified HTTP/1.1 wire-protocol safety kernel (`web.proto`).
+///
+/// Uses `std.simd.StrSpan` and `verified def` loop invariants/termination measures
+/// proved by Z3 via `geisha verify` to prevent out-of-bounds reads, integer overflow,
+/// CRLF header injection, and CL.TE / TE.CL HTTP Request Smuggling.
+
+use std.buf.{bufNew, bufPushByte, bufToString}
+use std.list.{listLen, listRev}
+use std.simd.{StrSpan, strSpan, spanFindByte}
+
+/// Structured HTTP/1.1 protocol error with its canonical HTTP status code
+/// (e.g. `400`, `411`, `413`, `414`, `431`, `505`).
+pub data ProtoError {
+    ProtoError { status: Int, message: String }
+}
+
+/// Parsed HTTP/1.1 request line (`METHOD target HTTP/1.x`).
+pub data ParsedRequestLine {
+    ParsedRequestLine {
+        method: String,
+        target: String,
+        path: String,
+        query: String,
+        versionMinor: Int,
+    }
+}
+
+/// Single parsed HTTP header with lowercased name and OWS-trimmed value.
+pub data RawHeader {
+    RawHeader { name: String, value: String }
+}
+
+/// Resolved request body framing per RFC 9112 §6.3.
+pub data BodyFraming {
+    FramingEmpty,
+    FramingContentLength(Int64),
+    FramingChunked,
+}
+
+/// Bounded SIMD byte search wrapper whose postcondition guarantees `[start, n)`.
+verified def findByteIn(sp: StrSpan, n: Int, start: Int, b: Int): Int
+    requires 0 <= start && start <= n
+    ensures res -> res == -1 || (start <= res && res < n)
+= {
+    if (start >= n) {
+        -1
+    } else {
+        let idx = spanFindByte(sp, start, b);
+        if (idx >= start && idx < n) idx else -1
+    }
+}
+
+/// Convert ASCII uppercase bytes (`A-Z`) to lowercase (`a-z`) in a single linear pass.
+pub verified def asciiLower(s: String): String
+    ensures res -> strLen(res) == strLen(s)
+= {
+    let n = strLen(s);
+    let out = bufNew();
+    let i = cell 0;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        decreases n - @i
+    {
+        let idx = @i;
+        let b = strByteAt(s, idx);
+        if (b >= 65 && b <= 90) {
+            bufPushByte(out, b + 32)
+        } else {
+            bufPushByte(out, b)
+        };
+        i <- idx + 1
+    };
+    let res = bufToString(out);
+    if (strLen(res) == n) res else s
+}
+
+/// Trim leading and trailing RFC 9110 optional whitespace (`SP` = `0x20`, `HTAB` = `0x09`).
+pub verified def trimOws(s: String): String
+    ensures res -> strLen(res) <= strLen(s)
+= {
+    let n = strLen(s);
+    let lo = cell 0;
+    while (@lo < n && (strByteAt(s, @lo) == 32 || strByteAt(s, @lo) == 9))
+        invariant 0 <= @lo && @lo <= n
+        decreases n - @lo
+    {
+        lo <- @lo + 1
+    };
+    let loVal = @lo;
+    let hi = cell n;
+    while (@hi > loVal && (strByteAt(s, @hi - 1) == 32 || strByteAt(s, @hi - 1) == 9))
+        invariant loVal <= @hi && @hi <= n
+        decreases @ hi - loVal
+    {
+        hi <- @hi - 1
+    };
+    strSlice(s, loVal, @hi)
+}
+
+/// RFC 9110 §5.6.2 token character (`tchar`) predicate.
+pub verified def isTchar(b: Int): Bool =
+    (b >= 48 && b <= 57)
+    || (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+    || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+    || b == 96 || b == 124 || b == 126
+
+/// Return `true` iff `s` is a non-empty RFC 9110 token (all bytes satisfy `isTchar`).
+pub verified def isValidToken(s: String): Bool
+    ensures res -> res ==> (strLen(s) > 0)
+= {
+    let n = strLen(s);
+    if (n == 0) {
+        false
+    } else {
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            decreases n - @i
+        {
+            let idx = @i;
+            if (!isTchar(strByteAt(s, idx))) {
+                ok <- false;
+                i <- n
+            } else {
+                i <- idx + 1
+            }
+        };
+        @ok
+    }
+}
+
+/// Return `true` iff `s` contains no CR (`\r`), LF (`\n`), NUL (`0x00`), or disallowed
+/// control bytes (rejects CRLF response splitting / header injection).
+pub verified def isValidHeaderValue(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let ok = cell true;
+    while (@i < n)
+        invariant 0 <= @i && @i <= n
+        decreases n - @i
+    {
+        let idx = @i;
+        let b = strByteAt(s, idx);
+        if (b == 0 || b == 10 || b == 13 || (b < 32 && b != 9) || b == 127) {
+            ok <- false;
+            i <- n
+        } else {
+            i <- idx + 1
+        }
+    };
+    @ok
+}
+
+/// Find the end of the HTTP/1.1 header section (`\r\n\r\n`) using SIMD byte scanning.
+///
+/// Returns the byte offset immediately after `\r\n\r\n` (where the body starts),
+/// or `-1` if the delimiter is not yet present.
+pub verified def findHeaderEnd(raw: String): Int
+    ensures res -> res == -1 || (res >= 4 && res <= strLen(raw))
+= {
+    let sp = strSpan(raw);
+    let n = strLen(raw);
+    if (n < 4) {
+        -1
+    } else {
+        let i = cell 0;
+        let found = cellNew(-1);
+        while (@i <= n - 4 && @found == -1)
+            invariant 0 <= @i && @i <= n
+            invariant @ found == -1 || (@found >= 4 && @found <= n)
+            decreases n - @i
+        {
+            let start = @i;
+            let cr = findByteIn(sp, n, start, 13);
+            if (cr < 0 || cr > n - 4) {
+                found <- -1;
+                i <- n
+            } else if (
+                strByteAt(raw, cr + 1) == 10
+                && strByteAt(raw, cr + 2) == 13
+                && strByteAt(raw, cr + 3) == 10
+            ) {
+                found <- cr + 4;
+                i <- n
+            } else {
+                found <- -1;
+                i <- cr + 1
+            }
+        };
+        @found
+    }
+}
+
+/// Find the first `\r\n` starting at `start` in `raw`, returning the index of `\r`,
+/// or `-1` if not found.
+pub verified def findCrlf(raw: String, start: Int): Int
+    requires start >= 0
+    ensures res -> res == -1 || (res >= start && res < strLen(raw) - 1)
+= {
+    let sp = strSpan(raw);
+    let n = strLen(raw);
+    if (n < 2 || start > n - 2) {
+        -1
+    } else {
+        let i = cell start;
+        let found = cellNew(-1);
+        while (@i <= n - 2 && @found == -1)
+            invariant start <= @i && @i <= n
+            invariant @ found == -1 || (@found >= start && @found < n - 1)
+            decreases n - @i
+        {
+            let cur = @i;
+            let cr = findByteIn(sp, n, cur, 13);
+            if (cr < 0 || cr > n - 2) {
+                found <- -1;
+                i <- n
+            } else if (strByteAt(raw, cr + 1) == 10) {
+                found <- cr;
+                i <- n
+            } else {
+                found <- -1;
+                i <- cr + 1
+            }
+        };
+        @found
+    }
+}
+
+/// Strictly parse an HTTP/1.1 (or HTTP/1.0) request line: `METHOD SP request-target SP HTTP/1.x`.
+///
+/// Rejects invalid method tokens, whitespace/control characters in request-target,
+/// overly long targets (> 8192 bytes -> `414`), and unsupported HTTP versions (`505`).
+pub verified def parseRequestLine(line: String): Result ParsedRequestLine ProtoError = {
+    let sp = strSpan(line);
+    let n = strLen(line);
+    let sp1 = findByteIn(sp, n, 0, 32);
+    if (sp1 <= 0) {
+        Err(ProtoError { status: 400, message: "malformed request line: missing method separator" })
+    } else {
+        let method = strSlice(line, 0, sp1);
+        if (!isValidToken(method)) {
+            Err(ProtoError { status: 400, message: "invalid HTTP method token" })
+        } else {
+            let sp2 = findByteIn(sp, n, sp1 + 1, 32);
+            if (sp2 <= sp1 + 1) {
+                Err(ProtoError { status: 400, message: "malformed request line: missing target or version" })
+            } else {
+                let targetLen = sp2 - (sp1 + 1);
+                if (targetLen > 8192) {
+                    Err(ProtoError { status: 414, message: "request-target too long" })
+                } else {
+                    let target = strSlice(line, sp1 + 1, sp2);
+                    let version = strSlice(line, sp2 + 1, n);
+                    let versionMinor = if (version == "HTTP/1.1") 1
+                        else if (version == "HTTP/1.0") 0
+                        else -1;
+                    if (versionMinor < 0) {
+                        if (strLen(version) >= 5 && strSlice(version, 0, 5) == "HTTP/") {
+                            Err(ProtoError { status: 505, message: "HTTP version not supported: " + version })
+                        } else {
+                            Err(ProtoError { status: 400, message: "invalid HTTP version: " + version })
+                        }
+                    } else {
+                        let tsp = strSpan(target);
+                        let tn = strLen(target);
+                        let ti = cell 0;
+                        let targetOk = cell true;
+                        while (@ti < tn)
+                            invariant 0 <= @ti && @ti <= tn
+                            decreases tn - @ti
+                        {
+                            let idx = @ti;
+                            let b = strByteAt(target, idx);
+                            if (b <= 32 || b == 127) {
+                                targetOk <- false;
+                                ti <- tn
+                            } else {
+                                ti <- idx + 1
+                            }
+                        };
+                        if (!@targetOk) {
+                            Err(ProtoError { status: 400, message: "invalid byte in request-target" })
+                        } else {
+                            let qPos = findByteIn(tsp, tn, 0, 63);
+                            let (path, query) = if (qPos < 0) {
+                                (target, "")
+                            } else {
+                                (strSlice(target, 0, qPos), strSlice(target, qPos + 1, tn))
+                            };
+                            if (strLen(path) == 0) {
+                                Err(ProtoError { status: 400, message: "empty request path" })
+                            } else {
+                                Ok(ParsedRequestLine {
+                                    method: method,
+                                    target: target,
+                                    path: path,
+                                    query: query,
+                                    versionMinor: versionMinor,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strictly parse a single HTTP/1.1 header line (`name: value`).
+///
+/// Per RFC 9112 §5.1, rejects any whitespace between field-name and `:` (preventing
+/// header smuggling), validates `name` as an RFC 9110 token, validates `value` against
+/// CRLF/NUL injection, and lowercases `name`.
+pub verified def parseHeaderLine(line: String): Result RawHeader ProtoError = {
+    let sp = strSpan(line);
+    let n = strLen(line);
+    let colon = findByteIn(sp, n, 0, 58);
+    if (colon <= 0) {
+        Err(ProtoError { status: 400, message: "malformed header line: missing colon" })
+    } else {
+        let rawName = strSlice(line, 0, colon);
+        if (!isValidToken(rawName)) {
+            Err(ProtoError { status: 400, message: "invalid HTTP header name" })
+        } else {
+            let rawVal = strSlice(line, colon + 1, n);
+            if (!isValidHeaderValue(rawVal)) {
+                Err(ProtoError { status: 400, message: "invalid byte in HTTP header value" })
+            } else {
+                let lowerName = asciiLower(rawName);
+                let val = trimOws(rawVal);
+                Ok(RawHeader { name: lowerName, value: val })
+            }
+        }
+    }
+}
+
+/// Strictly parse a non-negative ASCII decimal `Content-Length` integer into `Int64`.
+///
+/// Rejects empty strings, signs (`+`/`-`), embedded spaces, non-digits, and `Int64` overflow.
+pub verified def parseContentLengthStrict(raw: String): Result Int64 ProtoError
+    ensures res -> match res {
+        Ok(v) -> v >= intToI64(0),
+        Err(_) -> true,
+    }
+= {
+    let n = strLen(raw);
+    if (n == 0 || n > 19) {
+        Err(ProtoError { status: 400, message: "invalid Content-Length" })
+    } else {
+        let acc = cell intToI64(0);
+        let i = cell 0;
+        let ok = cell true;
+        let maxDiv10 = 922337203685477580i64;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            invariant @ acc >= intToI64(0)
+            decreases n - @i
+        {
+            let idx = @i;
+            let b = strByteAt(raw, idx);
+            if (b < 48 || b > 57) {
+                ok <- false;
+                i <- n
+            } else {
+                let d = intToI64(b - 48);
+                let cur = @acc;
+                if (cur > maxDiv10 || (cur == maxDiv10 && d > intToI64(7))) {
+                    ok <- false;
+                    i <- n
+                } else {
+                    acc <- cur * intToI64(10) + d;
+                    i <- idx + 1
+                }
+            }
+        };
+        if (@ok) Ok(@acc)
+        else Err(ProtoError { status: 400, message: "invalid or overflowing Content-Length" })
+    }
+}
+
+/// Parse a potentially comma-separated `Content-Length` header value, requiring every
+/// listed integer to be valid and identical (RFC 9112 §6.3 anti-smuggling rule).
+pub verified def parseContentLengthHeaderValue(raw: String): Result Int64 ProtoError = {
+    let sp = strSpan(raw);
+    let n = strLen(raw);
+    if (n == 0) {
+        Err(ProtoError { status: 400, message: "empty Content-Length" })
+    } else {
+        let hasSeen = cell false;
+        let seenVal = cell intToI64(0);
+        let err: Cell (Option ProtoError) = cell None;
+        let i = cell 0;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            decreases n - @i
+        {
+            let start = @i;
+            let comma = findByteIn(sp, n, start, 44);
+            let endIdx = if (comma < 0) n else comma;
+            let part = trimOws(strSlice(raw, start, endIdx));
+            let failed = match parseContentLengthStrict(part) {
+                Err(e) -> {
+                    err <- Some(e);
+                    true
+                },
+                Ok(v) -> {
+                    if (!@hasSeen) {
+                        hasSeen <- true;
+                        seenVal <- v;
+                        if (comma == n - 1) {
+                            err <- Some(ProtoError { status: 400, message: "trailing comma in Content-Length" });
+                            true
+                        } else {
+                            false
+                        }
+                    } else if (@seenVal != v) {
+                        err <- Some(ProtoError {
+                            status: 400,
+                            message: "conflicting Content-Length values",
+                        });
+                        true
+                    } else if (comma == n - 1) {
+                        err <- Some(ProtoError { status: 400, message: "trailing comma in Content-Length" });
+                        true
+                    } else {
+                        false
+                    }
+                },
+            };
+            if (failed || comma < 0 || comma == n - 1) {
+                i <- n
+            } else {
+                i <- comma + 1
+            }
+        };
+        let finalVal = @seenVal;
+        match @err {
+            Some(e) -> Err(e),
+            None ->
+                if (@hasSeen && finalVal >= intToI64(0)) Ok(finalVal)
+                else Err(ProtoError { status: 400, message: "missing Content-Length" }),
+        }
+    }
+}
+
+/// Validate a `Transfer-Encoding` header value: must contain `"chunked"` (case-insensitive)
+/// as the sole transfer coding without duplicates.
+pub verified def validateTransferEncodingChunked(val: String): Result Bool ProtoError = {
+    let lower = asciiLower(val);
+    let sp = strSpan(lower);
+    let n = strLen(lower);
+    if (n == 0) {
+        Err(ProtoError { status: 400, message: "empty Transfer-Encoding" })
+    } else {
+        let chunkedCount = cell intToI64(0);
+        let lastWasChunked = cell false;
+        let err: Cell (Option ProtoError) = cell None;
+        let i = cell 0;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            decreases n - @i
+        {
+            let start = @i;
+            let comma = findByteIn(sp, n, start, 44);
+            let endIdx = if (comma < 0) n else comma;
+            let coding = trimOws(strSlice(lower, start, endIdx));
+            match @err {
+                Some(_) -> (),
+                None ->
+                    if (strLen(coding) == 0) {
+                        err <- Some(ProtoError { status: 400, message: "empty transfer coding" })
+                    } else if (coding == "chunked") {
+                        chunkedCount <- @chunkedCount + intToI64(1);
+                        lastWasChunked <- true;
+                        if (comma == n - 1) {
+                            err <- Some(ProtoError { status: 400, message: "trailing comma in Transfer-Encoding" })
+                        } else ()
+                    } else {
+                        err <- Some(ProtoError { status: 501, message: "unsupported Transfer-Encoding: " + coding })
+                    },
+            };
+            if (comma < 0 || comma == n - 1) {
+                i <- n
+            } else {
+                i <- comma + 1
+            }
+        };
+        match @err {
+            Some(e) -> Err(e),
+            None ->
+                if (@chunkedCount == intToI64(1) && @lastWasChunked) Ok(true)
+                else Err(ProtoError { status: 400, message: "invalid Transfer-Encoding header" }),
+        }
+    }
+}
+
+/// Resolve HTTP/1.1 request body framing strictly per RFC 9112 §6.3.
+///
+/// Security invariants enforced and statically checked:
+/// - Rejects any request carrying BOTH `Transfer-Encoding` and `Content-Length` (`400`).
+/// - Rejects conflicting/duplicate unequal `Content-Length` headers (`400`).
+/// - Rejects `Content-Length` exceeding `maxBodyBytes` when `maxBodyBytes >= 0` (`413`).
+/// - Rejects duplicate or non-`chunked` `Transfer-Encoding` (`400`/`501`).
+pub verified def resolveBodyFraming(headers: List RawHeader, maxBodyBytes: Int64): Result BodyFraming ProtoError = {
+    let cur = cell headers;
+    let hasTe = cell false;
+    let hasCl = cell false;
+    let clVal = cell intToI64(0);
+    let err: Cell (Option ProtoError) = cell None;
+    let total = listLen(headers);
+    let i = cell 0;
+    while (@i < total)
+        invariant 0 <= @i && @i <= total
+        decreases total - @i
+    {
+        let idx = @i;
+        match @err {
+            Some(_) -> (),
+            None -> match @cur {
+                Nil -> (),
+                Cons(h, rest) -> {
+                    cur <- rest;
+                    if (h.name == "transfer-encoding") {
+                        if (@hasTe) {
+                            err <- Some(ProtoError { status: 400, message: "duplicate Transfer-Encoding header" })
+                        } else {
+                            match validateTransferEncodingChunked(h.value) {
+                                Err(e) -> err <- Some(e),
+                                Ok(_) -> hasTe <- true,
+                            }
+                        }
+                    } else if (h.name == "content-length") {
+                        match parseContentLengthHeaderValue(h.value) {
+                            Err(e) -> err <- Some(e),
+                            Ok(v) ->
+                                if (v < intToI64(0)) {
+                                    err <- Some(ProtoError { status: 400, message: "negative Content-Length" })
+                                } else if (!@hasCl) {
+                                    hasCl <- true;
+                                    clVal <- v
+                                } else if (@clVal != v) {
+                                    err <- Some(ProtoError {
+                                        status: 400,
+                                        message: "duplicate conflicting Content-Length headers",
+                                    })
+                                } else (),
+                        }
+                    } else ()
+                },
+            },
+        };
+        i <- idx + 1
+    };
+    match @err {
+        Some(e) -> Err(e),
+        None ->
+            if (@hasTe) {
+                if (@hasCl) {
+                    Err(ProtoError {
+                        status: 400,
+                        message: "request contains both Transfer-Encoding and Content-Length",
+                    })
+                } else {
+                    Ok(FramingChunked)
+                }
+            } else if (!@hasCl) {
+                Ok(FramingEmpty)
+            } else {
+                let n = @clVal;
+                if (n < intToI64(0)) {
+                    Err(ProtoError { status: 400, message: "invalid Content-Length" })
+                } else if (maxBodyBytes >= intToI64(0) && n > maxBodyBytes) {
+                    Err(ProtoError { status: 413, message: "request payload too large" })
+                } else if (n == intToI64(0)) {
+                    Ok(FramingEmpty)
+                } else {
+                    Ok(FramingContentLength(n))
+                }
+            },
+    }
+}
+
+/// Strictly parse an RFC 9112 §7.1 chunk-size line (`1*HEXDIG [ chunk-ext ]`).
+///
+/// Rejects empty hex sizes, invalid bytes, overflow beyond `Int64`, or sizes > `maxChunkBytes` (`413`).
+pub verified def parseChunkSizeLine(line: String, maxChunkBytes: Int64): Result Int64 ProtoError
+    ensures res -> match res {
+        Ok(sz) -> sz >= intToI64(0) && (maxChunkBytes < intToI64(0) || sz <= maxChunkBytes),
+        Err(_) -> true,
+    }
+= {
+    let sp = strSpan(line);
+    let n = strLen(line);
+    let semi = findByteIn(sp, n, 0, 59);
+    let hexEnd = if (semi < 0) n else semi;
+    let hexPart = trimOws(strSlice(line, 0, hexEnd));
+    let hn = strLen(hexPart);
+    if (hn == 0 || hn > 16) {
+        Err(ProtoError { status: 400, message: "invalid chunk size line" })
+    } else {
+        let acc = cell intToI64(0);
+        let i = cell 0;
+        let ok = cell true;
+        let maxDiv16 = 576460752303423487i64;
+        while (@i < hn)
+            invariant 0 <= @i && @i <= hn
+            invariant @ acc >= intToI64(0)
+            decreases hn - @i
+        {
+            let idx = @i;
+            let b = strByteAt(hexPart, idx);
+            let d = if (b >= 48 && b <= 57) b - 48
+                else if (b >= 65 && b <= 70) b - 55
+                else if (b >= 97 && b <= 102) b - 87
+                else -1;
+            if (d < 0) {
+                ok <- false;
+                i <- hn
+            } else {
+                let cur = @acc;
+                if (cur > maxDiv16) {
+                    ok <- false;
+                    i <- hn
+                } else {
+                    acc <- cur * intToI64(16) + intToI64(d);
+                    i <- idx + 1
+                }
+            }
+        };
+        if (!@ok) {
+            Err(ProtoError { status: 400, message: "invalid or overflowing chunk size" })
+        } else {
+            let sz = @acc;
+            if (maxChunkBytes >= intToI64(0) && sz > maxChunkBytes) {
+                Err(ProtoError { status: 413, message: "chunked request payload too large" })
+            } else {
+                Ok(sz)
+            }
+        }
+    }
+}
+
+/// Parse an entire HTTP/1.1 request head block (everything before `\r\n\r\n`),
+/// returning the parsed request line, lowercased headers, and validated body framing.
+pub verified def parseRequestHead(
+    headBlock: String,
+    maxHeaderCount: Int,
+    maxBodyBytes: Int64,
+): Result (ParsedRequestLine, List RawHeader, BodyFraming) ProtoError
+    requires maxHeaderCount >= 1
+= {
+    let n = strLen(headBlock);
+    let firstCr = findCrlf(headBlock, 0);
+    let reqLineStr = if (firstCr < 0) headBlock else strSlice(headBlock, 0, firstCr);
+    match parseRequestLine(reqLineStr) {
+        Err(e) -> Err(e),
+        Ok(reqLine) -> {
+            let startPos = if (firstCr < 0 || firstCr > n - 2) n else firstCr + 2;
+            let hdrs: Cell (List RawHeader) = cell Nil;
+            let err: Cell (Option ProtoError) = cell None;
+            let count = cell intToI64(0);
+            let maxHdr64 = intToI64(maxHeaderCount);
+            let pos = cell startPos;
+            while (@pos < n)
+                invariant 0 <= @pos && @pos <= n
+                decreases n - @pos
+            {
+                let start = @pos;
+                let cr = findCrlf(headBlock, start);
+                let lineEnd = if (cr < 0) n else cr;
+                let line = strSlice(headBlock, start, lineEnd);
+                let stop = if (strLen(line) == 0) {
+                    true
+                } else if (@count >= maxHdr64) {
+                    err <- Some(ProtoError { status: 431, message: "too many request headers" });
+                    true
+                } else {
+                    match parseHeaderLine(line) {
+                        Err(e) -> {
+                            err <- Some(e);
+                            true
+                        },
+                        Ok(h) -> {
+                            hdrs <- Cons(h, @hdrs);
+                            count <- @count + intToI64(1);
+                            false
+                        },
+                    }
+                };
+                if (stop || cr < 0 || cr > n - 2) {
+                    pos <- n
+                } else {
+                    pos <- cr + 2
+                }
+            };
+            match @err {
+                Some(e) -> Err(e),
+                None -> {
+                    let ordered = listRev(@hdrs);
+                    match resolveBodyFraming(ordered, maxBodyBytes) {
+                        Err(e) -> Err(e),
+                        Ok(framing) -> Ok((reqLine, ordered, framing)),
+                    }
+                },
+            }
+        },
+    }
+}

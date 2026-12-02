@@ -1,0 +1,14 @@
+name = "web_worker_example"
+version = "0.1.0"
+entry = "src/main.gsa"
+
+[deps]
+web = { path = "../.." }
+
+[target.wasm-gc]
+exports = ["fetchEntry"]
+owns_main = true
+
+[target.js]
+exports = ["fetchEntry"]
+owns_main = true
