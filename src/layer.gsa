@@ -308,10 +308,14 @@ def stripWeakTagPrefix(tag: String): String = {
     else t
 }
 
-/// RFC 9110 §13.1.2 / §8.8.3 weak entity-tag list matcher for `If-None-Match` against a
-/// derived gzip ETag (`\` is an ordinary `etagc` character, not a quote escape).
-def gzipIfNoneMatchMatches(reqHdrs: Headers, derivedEtag: String): Bool = {
-    let curOpaque = stripWeakTagPrefix(derivedEtag);
+/// RFC 9110 §13.1.2 / §8.8.3 weak entity-tag list matcher for `If-None-Match` against an
+/// optional selected representation ETag (`*` matches any existing representation even when
+/// no `ETag` header is present; `\` is an ordinary `etagc` character, not a quote escape).
+def gzipIfNoneMatchMatchesOpt(reqHdrs: Headers, etagOpt: Option String): Bool = {
+    let curOpaqueOpt = match etagOpt {
+        Some(et) -> Some(stripWeakTagPrefix(et)),
+        None -> None,
+    };
     let lines = headersGetAll(reqHdrs, "if-none-match");
     let curLine = cell lines;
     let matched = cell false;
@@ -333,8 +337,16 @@ def gzipIfNoneMatchMatches(reqHdrs: Headers, derivedEtag: String): Bool = {
                         j <- @j + 1
                     };
                     let item = trimOws(strSlice(line, start, @j));
-                    if (item == "*" || (strLen(item) > 0 && stripWeakTagPrefix(item) == curOpaque)) {
+                    if (item == "*") {
                         matched <- true
+                    } else if (strLen(item) > 0) {
+                        match curOpaqueOpt {
+                            Some(curOpaque) ->
+                                if (stripWeakTagPrefix(item) == curOpaque) {
+                                    matched <- true
+                                } else (),
+                            None -> (),
+                        }
                     } else ();
                     i <- if (@j < n) @j + 1 else n
                 }
@@ -344,25 +356,23 @@ def gzipIfNoneMatchMatches(reqHdrs: Headers, derivedEtag: String): Bool = {
     @matched
 }
 
+def isIfNoneMatchHit(reqMethod: Method, origHdrs: Headers, status: Int, respHdrs: Headers): Bool =
+    status >= 200
+    && status < 300
+    && !isBodylessStatus(status)
+    && (reqMethod == Get || reqMethod == Head)
+    && gzipIfNoneMatchMatchesOpt(origHdrs, headersGet(respHdrs, "etag"))
+
+def toNotModifiedResponse(hdrs: Headers): Response = Response {
+    status: 304,
+    headers: headersRemove(headersRemove(hdrs, "content-length"), "content-range"),
+    body: BodyEmpty,
+}
+
 def finishGzipResponse(req: Request, respVary: Response, gzArr: ImmArray Int): Response = {
     let gzHdrs = applyGzipHeaders(respVary.headers, immArrayLen(gzArr));
-    let is304 = if (
-        respVary.status == 200
-        && (req.parts.method == Get || req.parts.method == Head)
-    ) {
-        match headersGet(gzHdrs, "etag") {
-            Some(gzEtag) -> gzipIfNoneMatchMatches(req.parts.headers, gzEtag),
-            None -> false,
-        }
-    } else {
-        false
-    };
-    if (is304) {
-        Response {
-            status: 304,
-            headers: headersRemove(gzHdrs, "content-length"),
-            body: BodyEmpty,
-        }
+    if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, gzHdrs)) {
+        toNotModifiedResponse(gzHdrs)
     } else if (req.parts.method == Head) {
         Response {
             status: respVary.status,
@@ -378,31 +388,14 @@ def finishGzipResponse(req: Request, respVary: Response, gzArr: ImmArray Int): R
     }
 }
 
-def maybeApplyNotModified(reqMethod: Method, origHdrs: Headers, resp: Response): Response =
-    if ((resp.status == 200 || resp.status == 206) && (reqMethod == Get || reqMethod == Head)) {
-        match headersGet(resp.headers, "etag") {
-            Some(et) ->
-                if (gzipIfNoneMatchMatches(origHdrs, et)) {
-                    Response {
-                        status: 304,
-                        headers: headersRemove(headersRemove(resp.headers, "content-length"), "content-range"),
-                        body: BodyEmpty,
-                    }
-                } else resp,
-            None -> resp,
-        }
-    } else {
-        resp
-    }
-
-def requestWithoutIfNoneMatch(req: Request): Request = {
+def requestWithHeaders(req: Request, hdrs: Headers): Request = {
     let p = req.parts;
     Request {
         parts: RequestParts {
             method: p.method,
             path: p.path,
             rawQuery: p.rawQuery,
-            headers: headersRemove(p.headers, "if-none-match"),
+            headers: hdrs,
             pathParams: p.pathParams,
             extensions: p.extensions,
             httpVersionMinor: p.httpVersionMinor,
@@ -412,58 +405,184 @@ def requestWithoutIfNoneMatch(req: Request): Request = {
     }
 }
 
+/// Standard post-processing when `If-None-Match` is NOT deferred (non-gzip clients, non-GET/HEAD,
+/// no `If-None-Match`, or Range re-dispatch after deferred `If-None-Match` did not match).
+def applyGzipPostProcess(cfg: GzipLayer, req: Request, clientAccepts: Bool, resp: Response): Response =
+    if (
+        headersHas(resp.headers, "content-encoding")
+        || resp.status == 206
+        || headersHas(resp.headers, "content-range")
+    ) {
+        resp
+    } else if (resp.status == 304) {
+        // RFC 9110 §15.4.5: 304 must include Vary headers that would have been sent in 200
+        appendVary(resp, "Accept-Encoding")
+    } else if (isBodylessStatus(resp.status)) {
+        resp
+    } else {
+        match resp.body {
+            BodyText(s) -> {
+                let respVary = appendVary(resp, "Accept-Encoding");
+                if (!clientAccepts || strLen(s) < cfg.minBytes) {
+                    respVary
+                } else {
+                    match gzipCompressLevel(bytesFromString(s), cfg.level) {
+                        Err(_) -> respVary,
+                        Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
+                    }
+                }
+            },
+            BodyBytes(bs) -> {
+                let respVary = appendVary(resp, "Accept-Encoding");
+                if (!clientAccepts || immArrayLen(bs) < cfg.minBytes) {
+                    respVary
+                } else {
+                    match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
+                        Err(_) -> respVary,
+                        Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
+                    }
+                }
+            },
+            _ -> resp,
+        }
+    }
+
+data GzipDeferredOutcome {
+    GzipDeferredHit304(Response),
+    GzipDeferredMiss(Response),
+}
+
+def evalGzipDeferred(cfg: GzipLayer, req: Request, resp: Response): GzipDeferredOutcome =
+    if (
+        headersHas(resp.headers, "content-encoding")
+        || resp.status == 206
+        || headersHas(resp.headers, "content-range")
+    ) {
+        if (isIfNoneMatchHit(req.parts.method, req.parts.headers, resp.status, resp.headers)) {
+            GzipDeferredHit304(toNotModifiedResponse(resp.headers))
+        } else {
+            GzipDeferredMiss(resp)
+        }
+    } else if (resp.status == 304) {
+        GzipDeferredHit304(appendVary(resp, "Accept-Encoding"))
+    } else if (isBodylessStatus(resp.status)) {
+        GzipDeferredMiss(resp)
+    } else {
+        match resp.body {
+            BodyText(s) -> {
+                let respVary = appendVary(resp, "Accept-Encoding");
+                if (strLen(s) < cfg.minBytes) {
+                    if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, respVary.headers)) {
+                        GzipDeferredHit304(toNotModifiedResponse(respVary.headers))
+                    } else {
+                        GzipDeferredMiss(respVary)
+                    }
+                } else {
+                    match gzipCompressLevel(bytesFromString(s), cfg.level) {
+                        Err(_) ->
+                            if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, respVary.headers)) {
+                                GzipDeferredHit304(toNotModifiedResponse(respVary.headers))
+                            } else {
+                                GzipDeferredMiss(respVary)
+                            },
+                        Ok(gz) -> {
+                            let gzArr = compBytesToImmArray(gz);
+                            let gzHdrs = applyGzipHeaders(respVary.headers, immArrayLen(gzArr));
+                            if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, gzHdrs)) {
+                                GzipDeferredHit304(toNotModifiedResponse(gzHdrs))
+                            } else if (req.parts.method == Head) {
+                                GzipDeferredMiss(Response {
+                                    status: respVary.status,
+                                    headers: gzHdrs,
+                                    body: BodyEmpty,
+                                })
+                            } else {
+                                GzipDeferredMiss(Response {
+                                    status: respVary.status,
+                                    headers: gzHdrs,
+                                    body: BodyBytes(gzArr),
+                                })
+                            }
+                        },
+                    }
+                }
+            },
+            BodyBytes(bs) -> {
+                let respVary = appendVary(resp, "Accept-Encoding");
+                if (immArrayLen(bs) < cfg.minBytes) {
+                    if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, respVary.headers)) {
+                        GzipDeferredHit304(toNotModifiedResponse(respVary.headers))
+                    } else {
+                        GzipDeferredMiss(respVary)
+                    }
+                } else {
+                    match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
+                        Err(_) ->
+                            if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, respVary.headers)) {
+                                GzipDeferredHit304(toNotModifiedResponse(respVary.headers))
+                            } else {
+                                GzipDeferredMiss(respVary)
+                            },
+                        Ok(gz) -> {
+                            let gzArr = compBytesToImmArray(gz);
+                            let gzHdrs = applyGzipHeaders(respVary.headers, immArrayLen(gzArr));
+                            if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, gzHdrs)) {
+                                GzipDeferredHit304(toNotModifiedResponse(gzHdrs))
+                            } else if (req.parts.method == Head) {
+                                GzipDeferredMiss(Response {
+                                    status: respVary.status,
+                                    headers: gzHdrs,
+                                    body: BodyEmpty,
+                                })
+                            } else {
+                                GzipDeferredMiss(Response {
+                                    status: respVary.status,
+                                    headers: gzHdrs,
+                                    body: BodyBytes(gzArr),
+                                })
+                            }
+                        },
+                    }
+                }
+            },
+            _ ->
+                if (isIfNoneMatchHit(req.parts.method, req.parts.headers, resp.status, resp.headers)) {
+                    GzipDeferredHit304(toNotModifiedResponse(resp.headers))
+                } else {
+                    GzipDeferredMiss(resp)
+                },
+        }
+    }
+
 pub instance Layer GzipLayer s {
     def applyLayer(cfg: GzipLayer, next) = (req: Request, st) -> {
         let clientAccepts = match headersGet(req.parts.headers, "accept-encoding") {
             Some(ae) -> acceptsGzip(ae),
             None -> false,
         };
-        // RFC 9110 §13.1.2 / §8.8.3.3: when client accepts gzip on GET/HEAD and sends If-None-Match,
-        // defer If-None-Match evaluation until after content-coding selection so an uncompressed ETag
-        // does not falsely 304 a gzip representation and `If-None-Match: *` 304 retains Vary: Accept-Encoding.
-        let deferInm =
-            clientAccepts
-            && (req.parts.method == Get || req.parts.method == Head)
-            && headersHas(req.parts.headers, "if-none-match");
-        let nextReq = if (deferInm) requestWithoutIfNoneMatch(req) else req;
-        let resp: Response = next(nextReq, st);
-        // Never compress already-encoded, bodyless, or partial 206/Content-Range responses (RFC 9110 §8.8.3.3).
-        if (
-            headersHas(resp.headers, "content-encoding")
-            || isBodylessStatus(resp.status)
-            || resp.status == 206
-            || headersHas(resp.headers, "content-range")
-        ) {
-            if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, resp) else resp
-        } else {
-            match resp.body {
-                BodyText(s) -> {
-                    let respVary = appendVary(resp, "Accept-Encoding");
-                    if (!clientAccepts || strLen(s) < cfg.minBytes) {
-                        if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary
+        let isGetOrHead = req.parts.method == Get || req.parts.method == Head;
+        let hasInm = headersHas(req.parts.headers, "if-none-match");
+        // RFC 9110 §13.1.2 / §13.2.2 / §8.8.3.3: when client accepts gzip on GET/HEAD with
+        // If-None-Match, temporarily strip If-None-Match and Range so we select the representation
+        // (gzip ETag + Vary: Accept-Encoding) and evaluate If-None-Match BEFORE Range.
+        if (clientAccepts && isGetOrHead && hasInm) {
+            let hasRange = headersHas(req.parts.headers, "range");
+            let hdrsNoInm = headersRemove(req.parts.headers, "if-none-match");
+            let probeHdrs = if (hasRange) headersRemove(hdrsNoInm, "range") else hdrsNoInm;
+            let probeResp: Response = next(requestWithHeaders(req, probeHdrs), st);
+            match evalGzipDeferred(cfg, req, probeResp) {
+                GzipDeferredHit304(r304) -> r304,
+                GzipDeferredMiss(cand) ->
+                    if (hasRange && req.parts.method == Get) {
+                        let rangeResp: Response = next(requestWithHeaders(req, hdrsNoInm), st);
+                        applyGzipPostProcess(cfg, req, clientAccepts, rangeResp)
                     } else {
-                        match gzipCompressLevel(bytesFromString(s), cfg.level) {
-                            Err(_) ->
-                                if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary,
-                            Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
-                        }
-                    }
-                },
-                BodyBytes(bs) -> {
-                    let respVary = appendVary(resp, "Accept-Encoding");
-                    if (!clientAccepts || immArrayLen(bs) < cfg.minBytes) {
-                        if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary
-                    } else {
-                        match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
-                            Err(_) ->
-                                if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, respVary) else respVary,
-                            Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
-                        }
-                    }
-                },
-                _ ->
-                    if (deferInm) maybeApplyNotModified(req.parts.method, req.parts.headers, resp) else resp,
+                        cand
+                    },
             }
+        } else {
+            let resp: Response = next(req, st);
+            applyGzipPostProcess(cfg, req, clientAccepts, resp)
         }
     }
 }

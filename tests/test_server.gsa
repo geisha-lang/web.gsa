@@ -450,6 +450,16 @@ def testFullServer(): Void = {
         Ok(_) -> (),
         Err(e) -> panic("writeFile big failed: " + e),
     };
+    let k1Buf = bufNew();
+    let k1i = cell 0;
+    while (@k1i < 1024) {
+        bufPushByte(k1Buf, 65 + (@k1i % 26));
+        k1i <- @k1i + 1
+    };
+    match writeFile(tmpDir + "/k1.txt", bufToString(k1Buf)) {
+        Ok(_) -> (),
+        Err(e) -> panic("writeFile k1 failed: " + e),
+    };
     let staleRangeFile = tmpDir + "/hello.txt";
     let secret = "server-test-secret";
     let baseRouter = match buildRouter((), [
@@ -1176,6 +1186,74 @@ def testFullServer(): Void = {
     assertTrue("gz_static_inm_star_small_304", strContains(gzInmStarSmall, "HTTP/1.1 304 Not Modified"));
     assertTrue("gz_static_inm_star_small_vary", strContains(gzInmStarSmall, "vary: Accept-Encoding"));
     assertEq("gz_static_inm_star_small_empty", strSlice(gzInmStarSmall, findHeaderEnd(gzInmStarSmall), strLen(gzInmStarSmall)), "");
+
+    // Astra v5 P2: If-None-Match: * / ETag-less 200 / Range precedence / Vary on uncompressed 304
+    let rawGetK1 = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_raw_200", strContains(rawGetK1, "HTTP/1.1 200 OK"));
+    let k1RawEtag = extractHeaderLineValue(rawGetK1, "etag: ");
+
+    let gzGetK1 = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_gz_200", strContains(gzGetK1, "HTTP/1.1 200 OK"));
+    let k1GzEtag = extractHeaderLineValue(gzGetK1, "etag: ");
+
+    // (1) 1024B static + gzip + If-None-Match: * + unsatisfiable Range: bytes=2000- -> 304 (NOT 416)
+    let k1StarBadRange = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nRange: bytes=2000-\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_star_bad_range_304", strContains(k1StarBadRange, "HTTP/1.1 304 Not Modified"));
+    assertTrue("k1_star_bad_range_vary", strContains(k1StarBadRange, "vary: Accept-Encoding"));
+    assertEq("k1_star_bad_range_etag", extractHeaderLineValue(k1StarBadRange, "etag: "), k1GzEtag);
+    assertEq("k1_star_bad_range_empty", strSlice(k1StarBadRange, findHeaderEnd(k1StarBadRange), strLen(k1StarBadRange)), "");
+
+    // (2) 1024B static + gzip + If-None-Match: * + valid Range: bytes=0-9 -> 304 + gzip ETag + Vary
+    let k1StarValidRange = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_star_valid_range_304", strContains(k1StarValidRange, "HTTP/1.1 304 Not Modified"));
+    assertTrue("k1_star_valid_range_vary", strContains(k1StarValidRange, "vary: Accept-Encoding"));
+    assertEq("k1_star_valid_range_etag", extractHeaderLineValue(k1StarValidRange, "etag: "), k1GzEtag);
+    assertEq("k1_star_valid_range_empty", strSlice(k1StarValidRange, findHeaderEnd(k1StarValidRange), strLen(k1StarValidRange)), "");
+
+    // (2b) 1024B static + gzip + non-matching If-None-Match + valid Range: bytes=0-9 -> 206 Partial Content
+    let k1MissValidRange = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_miss_valid_range_206", strContains(k1MissValidRange, "HTTP/1.1 206 Partial Content"));
+    assertTrue("k1_miss_valid_range_cr", strContains(k1MissValidRange, "content-range: bytes 0-9/1024"));
+
+    // (3) Existing ETag-less 200 text route + gzip + If-None-Match: * -> 304 (404 stays 404)
+    let plainNoEtagStar = immToStr(sendRawOnce(
+        port,
+        "GET /ping HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("plain_no_etag_star_304", strContains(plainNoEtagStar, "HTTP/1.1 304 Not Modified"));
+    assertTrue("plain_no_etag_star_vary", strContains(plainNoEtagStar, "vary: Accept-Encoding"));
+    assertEq("plain_no_etag_star_empty", strSlice(plainNoEtagStar, findHeaderEnd(plainNoEtagStar), strLen(plainNoEtagStar)), "");
+
+    let missingStar404 = immToStr(sendRawOnce(
+        port,
+        "GET /definitely-missing HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("missing_star_stays_404", strContains(missingStar404, "HTTP/1.1 404 Not Found"));
+
+    // (4) Static file WITHOUT Accept-Encoding: gzip + matching raw ETag -> 304 WITH Vary: Accept-Encoding
+    let rawInm304 = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: " + k1RawEtag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("raw_static_inm_304", strContains(rawInm304, "HTTP/1.1 304 Not Modified"));
+    assertTrue("raw_static_inm_304_vary", strContains(rawInm304, "vary: Accept-Encoding"));
+    assertEq("raw_static_inm_304_etag", extractHeaderLineValue(rawInm304, "etag: "), k1RawEtag);
+    assertEq("raw_static_inm_304_empty", strSlice(rawInm304, findHeaderEnd(rawInm304), strLen(rawInm304)), "");
 
     // 24. Clean graceful shutdown + idempotent repeated stopServerGraceful
     let stClean = stopServerGraceful(srv);
