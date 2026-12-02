@@ -19,8 +19,8 @@ sha256 = "1918a38a0039f127783d1d498e0cacbdd05627e16b7690b032224ee656712736"
 name = "compress"
 url = "github.com/geisha-lang/compress.gsa"
 version = "0.1.0"
-rev = "d152612a977d51d7a2ba21eefe226e7d4d1623ec"
-sha256 = "3f809473512c519443bfd1272005b02bc5cdb8b35e7000eabb0afcc0130579b8"
+rev = "cb99fe1f071e457134a733394c8c8c7dcdbb6d63"
+sha256 = "9618afbc7b812078d758df414bd418cd90c531f08262181763d91e054e8f036b"
 
 [[pkg]]
 name = "uuid"

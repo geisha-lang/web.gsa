@@ -107,7 +107,7 @@ export function createWebFetchHandler(
         if (!pullFn) {
           throw new Error(`Geisha web worker stream pull export '${pullName}' is missing`);
         }
-        const streamId = res.streamId;
+        const streamId = BigInt(res.streamId);
         const stream = new ReadableStream({
           pull(controller) {
             const frame = JSON.parse(pullFn(streamId));

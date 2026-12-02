@@ -739,9 +739,7 @@ pub instance FromJson Bool {
 
 pub instance FromJson Int {
     def fromJson(v) = match v {
-        VInt(n) ->
-            if (n < -2147483648i64 || n > 2147483647i64) Err(makeErr("$", "integer out of 32-bit Int range"))
-            else Ok(i64ToInt(n)),
+        VInt(n) -> Ok(i64ToInt(n)),
         _ -> Err(makeErr("$", "expected integer")),
     }
 }

@@ -368,41 +368,47 @@ pub verified def hasNoTraversalSeg(rel: String): Bool
         !(strLen(rel) == 1 && strByteAt(rel, 0) == 46)
         && !(strLen(rel) >= 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 47)
         && !(strLen(rel) >= 2 && strByteAt(rel, strLen(rel) - 2) == 47 && strByteAt(rel, strLen(rel) - 1) == 46)
-        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 2) ==> !(
-            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 47
-        ))
-        && !(strLen(rel) == 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46)
+    )
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 2) ==> !(
+        strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 47
+    ))
+    ensures res -> res ==> (
+        !(strLen(rel) == 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46)
         && !(strLen(rel) >= 3 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46 && strByteAt(rel, 2) == 47)
         && !(strLen(rel) >= 3 && strByteAt(rel, strLen(rel) - 3) == 47 && strByteAt(rel, strLen(rel) - 2) == 46 && strByteAt(rel, strLen(rel) - 1) == 46)
-        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 3) ==> !(
-            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 46 && strByteAt(rel, k + 3) == 47
-        ))
     )
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 3) ==> !(
+        strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 46 && strByteAt(rel, k + 3) == 47
+    ))
 = hasNoSingleDotSeg(rel) && hasNoDotDotSeg(rel)
 
 /// Statically verified safety certificate for a normalized relative static path:
 /// proved by Z3 to guarantee no leading/trailing `/`, no `//`, no `\` or NUL/control
 /// bytes, no standalone `.` segments, and no `..` path-traversal segments anywhere in `rel`.
 pub verified def isSafeRelPath(rel: String): Bool
+    ensures res -> res ==> (strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47))
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
+        strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
+    ))
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(
+        strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47
+    ))
     ensures res -> res ==> (
-        (strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47))
-        && (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
-            strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
-        ))
-        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
-        && !(strLen(rel) == 1 && strByteAt(rel, 0) == 46)
+        !(strLen(rel) == 1 && strByteAt(rel, 0) == 46)
         && !(strLen(rel) >= 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 47)
         && !(strLen(rel) >= 2 && strByteAt(rel, strLen(rel) - 2) == 47 && strByteAt(rel, strLen(rel) - 1) == 46)
-        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 2) ==> !(
-            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 47
-        ))
-        && !(strLen(rel) == 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46)
+    )
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 2) ==> !(
+        strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 47
+    ))
+    ensures res -> res ==> (
+        !(strLen(rel) == 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46)
         && !(strLen(rel) >= 3 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46 && strByteAt(rel, 2) == 47)
         && !(strLen(rel) >= 3 && strByteAt(rel, strLen(rel) - 3) == 47 && strByteAt(rel, strLen(rel) - 2) == 46 && strByteAt(rel, strLen(rel) - 1) == 46)
-        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 3) ==> !(
-            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 46 && strByteAt(rel, k + 3) == 47
-        ))
     )
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 3) ==> !(
+        strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 46 && strByteAt(rel, k + 3) == 47
+    ))
 = {
     let n = strLen(rel);
     if (n == 0) {
@@ -474,23 +480,43 @@ verified def normalizeStaticRelPathUnchecked(rawPath: String): Result String Str
 /// on `Ok(rel)` are proved by Z3.
 pub verified def normalizeStaticRelPath(rawPath: String): Result String String
     ensures res -> match res {
-        Ok(rel) -> (strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47))
-            && (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
-                strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
-            ))
-            && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
-            && !(strLen(rel) == 1 && strByteAt(rel, 0) == 46)
+        Ok(rel) -> strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47),
+        Err(_) -> true,
+    }
+    ensures res -> match res {
+        Ok(rel) -> forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
+            strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
+        ),
+        Err(_) -> true,
+    }
+    ensures res -> match res {
+        Ok(rel) -> forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(
+            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47
+        ),
+        Err(_) -> true,
+    }
+    ensures res -> match res {
+        Ok(rel) -> !(strLen(rel) == 1 && strByteAt(rel, 0) == 46)
             && !(strLen(rel) >= 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 47)
-            && !(strLen(rel) >= 2 && strByteAt(rel, strLen(rel) - 2) == 47 && strByteAt(rel, strLen(rel) - 1) == 46)
-            && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 2) ==> !(
-                strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 47
-            ))
-            && !(strLen(rel) == 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46)
+            && !(strLen(rel) >= 2 && strByteAt(rel, strLen(rel) - 2) == 47 && strByteAt(rel, strLen(rel) - 1) == 46),
+        Err(_) -> true,
+    }
+    ensures res -> match res {
+        Ok(rel) -> forall (k: Int) -> (0 <= k && k < strLen(rel) - 2) ==> !(
+            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 47
+        ),
+        Err(_) -> true,
+    }
+    ensures res -> match res {
+        Ok(rel) -> !(strLen(rel) == 2 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46)
             && !(strLen(rel) >= 3 && strByteAt(rel, 0) == 46 && strByteAt(rel, 1) == 46 && strByteAt(rel, 2) == 47)
-            && !(strLen(rel) >= 3 && strByteAt(rel, strLen(rel) - 3) == 47 && strByteAt(rel, strLen(rel) - 2) == 46 && strByteAt(rel, strLen(rel) - 1) == 46)
-            && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 3) ==> !(
-                strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 46 && strByteAt(rel, k + 3) == 47
-            )),
+            && !(strLen(rel) >= 3 && strByteAt(rel, strLen(rel) - 3) == 47 && strByteAt(rel, strLen(rel) - 2) == 46 && strByteAt(rel, strLen(rel) - 1) == 46),
+        Err(_) -> true,
+    }
+    ensures res -> match res {
+        Ok(rel) -> forall (k: Int) -> (0 <= k && k < strLen(rel) - 3) ==> !(
+            strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 46 && strByteAt(rel, k + 2) == 46 && strByteAt(rel, k + 3) == 47
+        ),
         Err(_) -> true,
     }
 = match normalizeStaticRelPathUnchecked(rawPath) {

@@ -908,10 +908,10 @@ def wsSendFrameRaw(
         ptrSetByte(p, 3, plen & 255)
     } else {
         ptrSetByte(p, 1, 127);
-        ptrSetByte(p, 2, 0);
-        ptrSetByte(p, 3, 0);
-        ptrSetByte(p, 4, 0);
-        ptrSetByte(p, 5, 0);
+        ptrSetByte(p, 2, (plen >>> 56) & 255);
+        ptrSetByte(p, 3, (plen >>> 48) & 255);
+        ptrSetByte(p, 4, (plen >>> 40) & 255);
+        ptrSetByte(p, 5, (plen >>> 32) & 255);
         ptrSetByte(p, 6, (plen >>> 24) & 255);
         ptrSetByte(p, 7, (plen >>> 16) & 255);
         ptrSetByte(p, 8, (plen >>> 8) & 255);
@@ -2422,22 +2422,28 @@ def ifRangeAllowsPartial(hdrs: Headers, currentStrongEtag: String): Bool =
 /// Files larger than this threshold stream via `BodyFile` with a weak ETag (`W/"..."`).
 def staticSingleMmapMaxBytes64(): Int64 = 16777216i64
 
-def rotr32(x: Int, n: Int): Int = (x >>> n) | (x << (32 - n))
+def u32(x: Int): Int = x & 0xFFFFFFFF
+
+def rotr32(x: Int, n: Int): Int = {
+    let v = x & 0xFFFFFFFF;
+    ((v >>> n) | (v << (32 - n))) & 0xFFFFFFFF
+}
 
 def u32ToHex8(v: Int): String = {
+    let u = v & 0xFFFFFFFF;
     let digits = "0123456789abcdef";
     let out = bufNew();
     let shift = cell 28;
     while (@shift >= 0) {
-        bufPushByte(out, strByteAt(digits, (v >>> @shift) & 15));
+        bufPushByte(out, strByteAt(digits, (u >>> @shift) & 15));
         shift <- @shift - 4
     };
     bufToString(out)
 }
 
 /// 100% `Send`-safe FIPS 180-4 SHA-256 over `ImmArray Int` using only function-local arrays
-/// (avoids `std.sha256`'s module-level mutable constant array so static routes stay `Send`).
-def staticSha256Hex(bs: ImmArray Int): String = {
+/// with explicit 32-bit unsigned masking (`& 0xFFFFFFFF`, safe on 64-bit `Int`).
+pub def staticSha256Hex(bs: ImmArray Int): String = {
     let k = arrayNew(64, 0);
     arraySet(k, 0, 0x428a2f98); arraySet(k, 1, 0x71374491); arraySet(k, 2, 0xb5c0fbcf); arraySet(k, 3, 0xe9b5dba5);
     arraySet(k, 4, 0x3956c25b); arraySet(k, 5, 0x59f111f1); arraySet(k, 6, 0x923f82a4); arraySet(k, 7, 0xab1c5ed5);
@@ -2487,20 +2493,20 @@ def staticSha256Hex(bs: ImmArray Int): String = {
         let wi = cell 0;
         while (@wi < 16) {
             let bOff = @wi * 4;
-            let word = (arrayGet(block, bOff) << 24)
+            let word = ((arrayGet(block, bOff) << 24)
                 | (arrayGet(block, bOff + 1) << 16)
                 | (arrayGet(block, bOff + 2) << 8)
-                | arrayGet(block, bOff + 3);
+                | arrayGet(block, bOff + 3)) & 0xFFFFFFFF;
             arraySet(w, @wi, word);
             wi <- @wi + 1
         };
         while (@wi < 64) {
             let idx = @wi;
-            let w15 = arrayGet(w, idx - 15);
-            let w2 = arrayGet(w, idx - 2);
-            let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
-            let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
-            arraySet(w, idx, arrayGet(w, idx - 16) + s0 + arrayGet(w, idx - 7) + s1);
+            let w15 = u32(arrayGet(w, idx - 15));
+            let w2 = u32(arrayGet(w, idx - 2));
+            let s0 = u32(rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3));
+            let s1 = u32(rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10));
+            arraySet(w, idx, u32(arrayGet(w, idx - 16) + s0 + arrayGet(w, idx - 7) + s1));
             wi <- idx + 1
         };
         let a = cell arrayGet(h, 0);
@@ -2514,30 +2520,30 @@ def staticSha256Hex(bs: ImmArray Int): String = {
         let r = cell 0;
         while (@r < 64) {
             let ri = @r;
-            let s1 = rotr32(@e, 6) ^ rotr32(@e, 11) ^ rotr32(@e, 25);
-            let ch = (@e & @f) ^ ((~@e) & @g);
-            let t1 = @hh + s1 + ch + arrayGet(k, ri) + arrayGet(w, ri);
-            let s0 = rotr32(@a, 2) ^ rotr32(@a, 13) ^ rotr32(@a, 22);
-            let maj = (@a & @b) ^ (@a & @c) ^ (@b & @c);
-            let t2 = s0 + maj;
+            let s1 = u32(rotr32(@e, 6) ^ rotr32(@e, 11) ^ rotr32(@e, 25));
+            let ch = u32((@e & @f) ^ (u32(~@e) & @g));
+            let t1 = u32(@hh + s1 + ch + arrayGet(k, ri) + arrayGet(w, ri));
+            let s0 = u32(rotr32(@a, 2) ^ rotr32(@a, 13) ^ rotr32(@a, 22));
+            let maj = u32((@a & @b) ^ (@a & @c) ^ (@b & @c));
+            let t2 = u32(s0 + maj);
             hh <- @g;
             g <- @f;
             f <- @e;
-            e <- @d + t1;
+            e <- u32(@d + t1);
             d <- @c;
             c <- @b;
             b <- @a;
-            a <- t1 + t2;
+            a <- u32(t1 + t2);
             r <- ri + 1
         };
-        arraySet(h, 0, arrayGet(h, 0) + @a);
-        arraySet(h, 1, arrayGet(h, 1) + @b);
-        arraySet(h, 2, arrayGet(h, 2) + @c);
-        arraySet(h, 3, arrayGet(h, 3) + @d);
-        arraySet(h, 4, arrayGet(h, 4) + @e);
-        arraySet(h, 5, arrayGet(h, 5) + @f);
-        arraySet(h, 6, arrayGet(h, 6) + @g);
-        arraySet(h, 7, arrayGet(h, 7) + @hh);
+        arraySet(h, 0, u32(arrayGet(h, 0) + @a));
+        arraySet(h, 1, u32(arrayGet(h, 1) + @b));
+        arraySet(h, 2, u32(arrayGet(h, 2) + @c));
+        arraySet(h, 3, u32(arrayGet(h, 3) + @d));
+        arraySet(h, 4, u32(arrayGet(h, 4) + @e));
+        arraySet(h, 5, u32(arrayGet(h, 5) + @f));
+        arraySet(h, 6, u32(arrayGet(h, 6) + @g));
+        arraySet(h, 7, u32(arrayGet(h, 7) + @hh));
         off <- base + 64
     };
     let out = bufNew();

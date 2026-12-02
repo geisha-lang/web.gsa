@@ -34,7 +34,7 @@ use web.request_id.{uuidV7RequestIdLayer}
 use web.server.{
     ServerConfig, ShutdownStatus, ShutdownClean, ShutdownTimedOut,
     serverConfig, startServer, runningServerPort, stopServer, stopServerGraceful,
-    staticDirRoute, wsUpgrade, nextChunkBufCap, utf8TruncateBytes,
+    staticDirRoute, wsUpgrade, nextChunkBufCap, utf8TruncateBytes, staticSha256Hex,
 }
 use web.proto.{findHeaderEnd}
 
@@ -1529,7 +1529,36 @@ def testMaxReqAndBoundedShutdown(): Void = {
     assertTrue("cancelled_handler_skipped_write", atomicLoad(clientSawDone) == 0)
 }
 
+/// FIPS 180-4 SHA-256 known-vector tests for `staticSha256Hex` (64-bit `Int` safe 32-bit masking).
+def testStaticSha256Vectors(): Void = {
+    let hEmpty = staticSha256Hex(stringToImmBytes(""));
+    assertEq(
+        "sha256_empty_full",
+        hEmpty,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    assertEq("sha256_empty_128", strSlice(hEmpty, 0, 32), "e3b0c44298fc1c149afbf4c8996fb924");
+
+    let hAbc = staticSha256Hex(stringToImmBytes("abc"));
+    assertEq(
+        "sha256_abc_full",
+        hAbc,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    assertEq("sha256_abc_128", strSlice(hAbc, 0, 32), "ba7816bf8f01cfea414140de5dae2223");
+
+    let hTwoBlock = staticSha256Hex(
+        stringToImmBytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+    );
+    assertEq(
+        "sha256_two_block_full",
+        hTwoBlock,
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    )
+}
+
 pub def main(): Void = {
+    testStaticSha256Vectors();
     testFullServer();
     testMaxReqAndBoundedShutdown();
     printLn("PASS [test_server]")
