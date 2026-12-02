@@ -13,7 +13,7 @@
 
 use std.buf.{bufNew, bufPushByte, bufToString}
 use std.str.{intToStr, strContains}
-use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicStore, chanTryRecv}
+use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd, chanTryRecv}
 use std.task.{spawn}
 use sys.fs.{mkdirAll, writeFile, removeDirAll, removeFile}
 use sys.net.{TcpStream, tcpConnect, tcpWrite, tcpWritePtr, tcpReadPtr, tcpSetReadTimeout, tcpClose}
@@ -461,9 +461,22 @@ def testFullServer(): Void = {
         Err(e) -> panic("writeFile k1 failed: " + e),
     };
     let staleRangeFile = tmpDir + "/hello.txt";
+    let cntRangeHits = atomicNew(0);
+    let cntPlainHits = atomicNew(0);
+    let cntPayload = bufToString(k1Buf);
     let secret = "server-test-secret";
     let baseRouter = match buildRouter((), [
         get("/ping", () -> "pong"),
+        get("/counted-range", () -> {
+            let _ = atomicAdd(cntRangeHits, 1);
+            let r0 = responseText(200, cntPayload);
+            let r1 = responseSetHeader(r0, "accept-ranges", "bytes");
+            responseSetHeader(r1, "etag", "\"cnt-v1\"")
+        }),
+        get("/counted-plain", () -> {
+            let _ = atomicAdd(cntPlainHits, 1);
+            responseText(200, cntPayload)
+        }),
         get("/host-echo", (parts: RequestParts) -> match headersGet(parts.headers, "host") { Some(v) -> v, None -> "none" }),
         head("/explicit-head", () -> "should-never-appear-on-wire"),
         get("/empty204", () -> (204, "should-never-appear-on-wire")),
@@ -1222,15 +1235,61 @@ def testFullServer(): Void = {
     assertEq("k1_star_valid_range_etag", extractHeaderLineValue(k1StarValidRange, "etag: "), k1GzEtag);
     assertEq("k1_star_valid_range_empty", strSlice(k1StarValidRange, findHeaderEnd(k1StarValidRange), strLen(k1StarValidRange)), "");
 
-    // (2b) 1024B static + gzip + non-matching If-None-Match + valid Range: bytes=0-9 -> 206 Partial Content
+    // (2b) 1024B static + gzip + non-matching If-None-Match + valid Range: bytes=0-9 -> 206 + Vary
     let k1MissValidRange = immToStr(sendRawOnce(
         port,
         "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
     ));
     assertTrue("k1_miss_valid_range_206", strContains(k1MissValidRange, "HTTP/1.1 206 Partial Content"));
     assertTrue("k1_miss_valid_range_cr", strContains(k1MissValidRange, "content-range: bytes 0-9/1024"));
+    assertTrue("k1_miss_valid_range_vary", strContains(k1MissValidRange, "vary: Accept-Encoding"));
+    assertEq("k1_miss_valid_range_body", strSlice(k1MissValidRange, findHeaderEnd(k1MissValidRange), strLen(k1MissValidRange)), "ABCDEFGHIJ");
 
-    // (3) Existing ETag-less 200 text route + gzip + If-None-Match: * -> 304 (404 stays 404)
+    // (2c) Direct 206 (with and without Accept-Encoding: gzip) MUST preserve Vary: Accept-Encoding
+    let k1DirectRangeGz = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_direct_range_gz_206", strContains(k1DirectRangeGz, "HTTP/1.1 206 Partial Content"));
+    assertTrue("k1_direct_range_gz_vary", strContains(k1DirectRangeGz, "vary: Accept-Encoding"));
+
+    let k1DirectRangeRaw = immToStr(sendRawOnce(
+        port,
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("k1_direct_range_raw_206", strContains(k1DirectRangeRaw, "HTTP/1.1 206 Partial Content"));
+    assertTrue("k1_direct_range_raw_vary", strContains(k1DirectRangeRaw, "vary: Accept-Encoding"));
+
+    // (2d) Astra v6 P1: Counting handler MUST be invoked EXACTLY ONCE on gzip + non-matching INM + Range
+    let cntRangeResp = immToStr(sendRawOnce(
+        port,
+        "GET /counted-range HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("counted_range_206", strContains(cntRangeResp, "HTTP/1.1 206 Partial Content"));
+    assertTrue("counted_range_cr", strContains(cntRangeResp, "content-range: bytes 0-9/1024"));
+    assertTrue("counted_range_vary", strContains(cntRangeResp, "vary: Accept-Encoding"));
+    assertEq("counted_range_body", strSlice(cntRangeResp, findHeaderEnd(cntRangeResp), strLen(cntRangeResp)), "ABCDEFGHIJ");
+    assertTrue("counted_range_invoked_once", atomicLoad(cntRangeHits) == 1);
+
+    // Also verify If-Range mismatch falls back to full 200 gzipped while STILL invoking handler only once (+1 -> 2)
+    let cntIfRangeFail = immToStr(sendRawOnce(
+        port,
+        "GET /counted-range HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nIf-Range: \"stale\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("counted_if_range_fail_200", strContains(cntIfRangeFail, "HTTP/1.1 200 OK"));
+    assertTrue("counted_if_range_fail_ce", strContains(cntIfRangeFail, "content-encoding: gzip"));
+    assertTrue("counted_if_range_fail_vary", strContains(cntIfRangeFail, "vary: Accept-Encoding"));
+    assertTrue("counted_if_range_invoked_once_more", atomicLoad(cntRangeHits) == 2);
+
+    let cntPlainResp = immToStr(sendRawOnce(
+        port,
+        "GET /counted-plain HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("counted_plain_200", strContains(cntPlainResp, "HTTP/1.1 200 OK"));
+    assertTrue("counted_plain_ce", strContains(cntPlainResp, "content-encoding: gzip"));
+    assertTrue("counted_plain_invoked_once", atomicLoad(cntPlainHits) == 1);
+
+    // (3) Existing ETag-less 200 text route + If-None-Match: * -> 304 + Vary BOTH WITH and WITHOUT Accept-Encoding (404 stays 404)
     let plainNoEtagStar = immToStr(sendRawOnce(
         port,
         "GET /ping HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
@@ -1239,11 +1298,25 @@ def testFullServer(): Void = {
     assertTrue("plain_no_etag_star_vary", strContains(plainNoEtagStar, "vary: Accept-Encoding"));
     assertEq("plain_no_etag_star_empty", strSlice(plainNoEtagStar, findHeaderEnd(plainNoEtagStar), strLen(plainNoEtagStar)), "");
 
+    let plainNoAeStar = immToStr(sendRawOnce(
+        port,
+        "GET /ping HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("plain_no_ae_star_304", strContains(plainNoAeStar, "HTTP/1.1 304 Not Modified"));
+    assertTrue("plain_no_ae_star_vary", strContains(plainNoAeStar, "vary: Accept-Encoding"));
+    assertEq("plain_no_ae_star_empty", strSlice(plainNoAeStar, findHeaderEnd(plainNoAeStar), strLen(plainNoAeStar)), "");
+
     let missingStar404 = immToStr(sendRawOnce(
         port,
         "GET /definitely-missing HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
     ));
     assertTrue("missing_star_stays_404", strContains(missingStar404, "HTTP/1.1 404 Not Found"));
+
+    let missingNoAeStar404 = immToStr(sendRawOnce(
+        port,
+        "GET /definitely-missing HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("missing_no_ae_star_stays_404", strContains(missingNoAeStar404, "HTTP/1.1 404 Not Found"));
 
     // (4) Static file WITHOUT Accept-Encoding: gzip + matching raw ETag -> 304 WITH Vary: Accept-Encoding
     let rawInm304 = immToStr(sendRawOnce(
