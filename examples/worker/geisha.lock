@@ -40,8 +40,8 @@ sha256 = "68cb7661cd57a7871f2dcfc6bcd79d6340b32d21ae71527e6f4b61b1e3d01214"
 name = "net"
 url = "github.com/geisha-lang/net.gsa"
 version = "0.1.0"
-rev = "cc391d6496fac9a2fba0d83dbfaf74b1d51d8e2c"
-sha256 = "2d8d9552e56dbd1a2492607a65ea0dfabb99dfddc041a5c700ef0734dc7c6587"
+rev = "682bf830002ce55a60557f35236126c016e6c637"
+sha256 = "01a7458452baaeccc0438c59a6e9f74b4b85ebd13510490822bd5fa710a64624"
 
 [[pkg]]
 name = "parsec"

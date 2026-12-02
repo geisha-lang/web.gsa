@@ -946,6 +946,12 @@ def testFullServer(): Void = {
     );
     let ws101 = readOneHttpResponse(wsFrag);
     assertTrue("ws_frag_101", strContains(ws101, "HTTP/1.1 101 Switching Protocols"));
+    // RFC 6455 §1.3 standard test vector: "dGhlIHNhbXBsZSBub25jZQ==" -> "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assertEq(
+        "ws_rfc6455_accept_vector",
+        extractHeaderLineValue(ws101, "sec-websocket-accept: "),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+    );
     wsWriteRawClientFrame(wsFrag, false, 1, true, "hello ");
     wsWriteRawClientFrame(wsFrag, true, 9, true, "ping-mid");
     wsWriteRawClientFrame(wsFrag, true, 0, true, "fragmented");
