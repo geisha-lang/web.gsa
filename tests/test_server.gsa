@@ -115,6 +115,34 @@ def immToStr(bs: ImmArray Int): String = {
     bufToString(out)
 }
 
+def immSliceToStr(bs: ImmArray Int, start: Int, endExcl: Int): String = {
+    let out = bufNew();
+    let i = cell start;
+    while (@i < endExcl) {
+        bufPushByte(out, immArrayGet(bs, @i) & 255);
+        i <- @i + 1
+    };
+    bufToString(out)
+}
+
+def findHeaderEndBytes(bs: ImmArray Int): Int = {
+    let n = immArrayLen(bs);
+    let i = cell 0;
+    let found = cellNew(-1);
+    while (@i + 3 < n && @found < 0) {
+        if (
+            immArrayGet(bs, @i) == 13
+            && immArrayGet(bs, @i + 1) == 10
+            && immArrayGet(bs, @i + 2) == 13
+            && immArrayGet(bs, @i + 3) == 10
+        ) {
+            found <- @i + 4
+        } else ();
+        i <- @i + 1
+    };
+    @found
+}
+
 def sendRawOnce(port: Int, rawReq: String): ImmArray Int = {
     let s = match tcpConnect("127.0.0.1", port) {
         Ok(st) -> st,
@@ -430,9 +458,14 @@ def testFullServer(): Void = {
     let outsideFile = "/tmp/geisha_web_outside_" + tag + ".txt";
     let _ = mkdirAll(tmpDir);
     let staticContent = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let tinyStaticContent = "0123456789";
     match writeFile(tmpDir + "/hello.txt", staticContent) {
         Ok(_) -> (),
         Err(e) -> panic("writeFile failed: " + e),
+    };
+    match writeFile(tmpDir + "/tiny.txt", tinyStaticContent) {
+        Ok(_) -> (),
+        Err(e) -> panic("writeFile tiny failed: " + e),
     };
     match writeFile(tmpDir + "/ver.txt", "abcdef") {
         Ok(_) -> (),
@@ -463,6 +496,7 @@ def testFullServer(): Void = {
     let staleRangeFile = tmpDir + "/hello.txt";
     let cntRangeHits = atomicNew(0);
     let cntPlainHits = atomicNew(0);
+    let cntUtf8Hits = atomicNew(0);
     let cntPayload = bufToString(k1Buf);
     let secret = "server-test-secret";
     let baseRouter = match buildRouter((), [
@@ -476,6 +510,30 @@ def testFullServer(): Void = {
         get("/counted-plain", () -> {
             let _ = atomicAdd(cntPlainHits, 1);
             responseText(200, cntPayload)
+        }),
+        get("/counted-utf8-range", () -> {
+            let _ = atomicAdd(cntUtf8Hits, 1);
+            let r0 = responseText(200, "你好");
+            let r1 = responseSetHeader(r0, "accept-ranges", "bytes");
+            responseSetHeader(r1, "etag", "\"utf8-v1\"")
+        }),
+        get("/file-slice", () -> Response {
+            status: 200,
+            headers: headersSet(
+                headersSet(headersEmpty(), "accept-ranges", "bytes"),
+                "etag",
+                "\"fs-v1\"",
+            ),
+            body: BodyFile { path: staleRangeFile, offset: 2i64, length: 4i64 },
+        }),
+        get("/file-unknown-len", () -> Response {
+            status: 200,
+            headers: headersSet(
+                headersSet(headersEmpty(), "accept-ranges", "bytes"),
+                "etag",
+                "\"fu-v1\"",
+            ),
+            body: BodyFile { path: staleRangeFile, offset: 0i64, length: -1i64 },
         }),
         get("/host-echo", (parts: RequestParts) -> match headersGet(parts.headers, "host") { Some(v) -> v, None -> "none" }),
         head("/explicit-head", () -> "should-never-appear-on-wire"),
@@ -1235,15 +1293,36 @@ def testFullServer(): Void = {
     assertEq("k1_star_valid_range_etag", extractHeaderLineValue(k1StarValidRange, "etag: "), k1GzEtag);
     assertEq("k1_star_valid_range_empty", strSlice(k1StarValidRange, findHeaderEnd(k1StarValidRange), strLen(k1StarValidRange)), "");
 
-    // (2b) 1024B static + gzip + non-matching If-None-Match + valid Range: bytes=0-9 -> 206 + Vary
-    let k1MissValidRange = immToStr(sendRawOnce(
+    // (2b) Astra v7 P2-1: When gzip representation is selected (1024B >= minBytes) and If-None-Match misses
+    //      (e.g. raw uncompressed ETag), Range is ignored per RFC 9110 §14.2 and full 200 gzipped is returned
+    //      (never mixing gzip ETag evaluation with an uncompressed 206 slice).
+    let k1RawEtagRangeGz = immToStr(sendRawOnce(
         port,
-        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+        "GET /static/k1.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + k1RawEtag + "\r\nRange: bytes=0-2\r\nConnection: close\r\n\r\n",
     ));
-    assertTrue("k1_miss_valid_range_206", strContains(k1MissValidRange, "HTTP/1.1 206 Partial Content"));
-    assertTrue("k1_miss_valid_range_cr", strContains(k1MissValidRange, "content-range: bytes 0-9/1024"));
-    assertTrue("k1_miss_valid_range_vary", strContains(k1MissValidRange, "vary: Accept-Encoding"));
-    assertEq("k1_miss_valid_range_body", strSlice(k1MissValidRange, findHeaderEnd(k1MissValidRange), strLen(k1MissValidRange)), "ABCDEFGHIJ");
+    assertTrue("k1_raw_etag_range_gz_200", strContains(k1RawEtagRangeGz, "HTTP/1.1 200 OK"));
+    assertTrue("k1_raw_etag_range_gz_ce", strContains(k1RawEtagRangeGz, "content-encoding: gzip"));
+    assertTrue("k1_raw_etag_range_gz_vary", strContains(k1RawEtagRangeGz, "vary: Accept-Encoding"));
+    assertEq("k1_raw_etag_range_gz_etag", extractHeaderLineValue(k1RawEtagRangeGz, "etag: "), k1GzEtag);
+
+    // When uncompressed representation is selected (< minBytes, e.g. tiny.txt 10B < 32B) and If-None-Match misses,
+    // local Range slicing operates on that SAME uncompressed representation -> 206 + Vary (If-Range honored).
+    let tinyMissRange206 = immToStr(sendRawOnce(
+        port,
+        "GET /static/tiny.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("tiny_miss_range_206", strContains(tinyMissRange206, "HTTP/1.1 206 Partial Content"));
+    assertTrue("tiny_miss_range_cr", strContains(tinyMissRange206, "content-range: bytes 0-3/10"));
+    assertTrue("tiny_miss_range_vary", strContains(tinyMissRange206, "vary: Accept-Encoding"));
+    assertEq("tiny_miss_range_body", strSlice(tinyMissRange206, findHeaderEnd(tinyMissRange206), strLen(tinyMissRange206)), "0123");
+
+    let tinyIfRangeStale = immToStr(sendRawOnce(
+        port,
+        "GET /static/tiny.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nIf-Range: \"stale\"\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("tiny_if_range_stale_200", strContains(tinyIfRangeStale, "HTTP/1.1 200 OK"));
+    assertTrue("tiny_if_range_stale_vary", strContains(tinyIfRangeStale, "vary: Accept-Encoding"));
+    assertEq("tiny_if_range_stale_body", strSlice(tinyIfRangeStale, findHeaderEnd(tinyIfRangeStale), strLen(tinyIfRangeStale)), tinyStaticContent);
 
     // (2c) Direct 206 (with and without Accept-Encoding: gzip) MUST preserve Vary: Accept-Encoding
     let k1DirectRangeGz = immToStr(sendRawOnce(
@@ -1260,27 +1339,19 @@ def testFullServer(): Void = {
     assertTrue("k1_direct_range_raw_206", strContains(k1DirectRangeRaw, "HTTP/1.1 206 Partial Content"));
     assertTrue("k1_direct_range_raw_vary", strContains(k1DirectRangeRaw, "vary: Accept-Encoding"));
 
-    // (2d) Astra v6 P1: Counting handler MUST be invoked EXACTLY ONCE on gzip + non-matching INM + Range
+    // (2d) Astra v6/v7 P1: Counting handlers MUST be invoked EXACTLY ONCE on gzip + non-matching INM + Range
+    //      - Compressible 1024B handler -> full 200 gzipped with derived gzip ETag + Vary, count == 1
     let cntRangeResp = immToStr(sendRawOnce(
         port,
         "GET /counted-range HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
     ));
-    assertTrue("counted_range_206", strContains(cntRangeResp, "HTTP/1.1 206 Partial Content"));
-    assertTrue("counted_range_cr", strContains(cntRangeResp, "content-range: bytes 0-9/1024"));
+    assertTrue("counted_range_200_gz", strContains(cntRangeResp, "HTTP/1.1 200 OK"));
+    assertTrue("counted_range_ce_gz", strContains(cntRangeResp, "content-encoding: gzip"));
     assertTrue("counted_range_vary", strContains(cntRangeResp, "vary: Accept-Encoding"));
-    assertEq("counted_range_body", strSlice(cntRangeResp, findHeaderEnd(cntRangeResp), strLen(cntRangeResp)), "ABCDEFGHIJ");
+    assertEq("counted_range_etag_gz", extractHeaderLineValue(cntRangeResp, "etag: "), "W/\"cnt-v1-gzip\"");
     assertTrue("counted_range_invoked_once", atomicLoad(cntRangeHits) == 1);
 
-    // Also verify If-Range mismatch falls back to full 200 gzipped while STILL invoking handler only once (+1 -> 2)
-    let cntIfRangeFail = immToStr(sendRawOnce(
-        port,
-        "GET /counted-range HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nIf-Range: \"stale\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
-    ));
-    assertTrue("counted_if_range_fail_200", strContains(cntIfRangeFail, "HTTP/1.1 200 OK"));
-    assertTrue("counted_if_range_fail_ce", strContains(cntIfRangeFail, "content-encoding: gzip"));
-    assertTrue("counted_if_range_fail_vary", strContains(cntIfRangeFail, "vary: Accept-Encoding"));
-    assertTrue("counted_if_range_invoked_once_more", atomicLoad(cntRangeHits) == 2);
-
+    //      - Plain dynamic handler without Accept-Ranges -> full 200 gzipped, count == 1
     let cntPlainResp = immToStr(sendRawOnce(
         port,
         "GET /counted-plain HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
@@ -1288,6 +1359,38 @@ def testFullServer(): Void = {
     assertTrue("counted_plain_200", strContains(cntPlainResp, "HTTP/1.1 200 OK"));
     assertTrue("counted_plain_ce", strContains(cntPlainResp, "content-encoding: gzip"));
     assertTrue("counted_plain_invoked_once", atomicLoad(cntPlainHits) == 1);
+
+    // (2e) Astra v7 P1: Multi-byte UTF-8 BodyText ("你好") sliced at bytes=0-0 returns raw BodyBytes [0xE4]
+    //      (NOT truncated BodyText) and invokes counting handler EXACTLY ONCE.
+    let utf8RawWire = sendRawOnce(
+        port,
+        "GET /counted-utf8-range HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-0\r\nConnection: close\r\n\r\n",
+    );
+    let utf8HdrEnd = findHeaderEndBytes(utf8RawWire);
+    let utf8Head = immSliceToStr(utf8RawWire, 0, utf8HdrEnd);
+    assertTrue("utf8_range_206", strContains(utf8Head, "HTTP/1.1 206 Partial Content"));
+    assertTrue("utf8_range_cr", strContains(utf8Head, "content-range: bytes 0-0/6"));
+    assertTrue("utf8_range_cl", strContains(utf8Head, "content-length: 1"));
+    assertTrue("utf8_range_vary", strContains(utf8Head, "vary: Accept-Encoding"));
+    assertTrue("utf8_range_body_len_1", immArrayLen(utf8RawWire) - utf8HdrEnd == 1);
+    assertTrue("utf8_range_byte_0xe4", immArrayGet(utf8RawWire, utf8HdrEnd) == 228);
+    assertTrue("utf8_range_invoked_once", atomicLoad(cntUtf8Hits) == 1);
+
+    // (2f) Astra v7 P2-2: BodyFile (offset=2, length=4) and BodyFile (length=-1) ignore local Range
+    //      under deferred If-None-Match and return the intact 200 representation (never 500 or bytes */-1).
+    let fileSliceResp = immToStr(sendRawOnce(
+        port,
+        "GET /file-slice HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("file_slice_200", strContains(fileSliceResp, "HTTP/1.1 200 OK"));
+    assertEq("file_slice_body", strSlice(fileSliceResp, findHeaderEnd(fileSliceResp), strLen(fileSliceResp)), "2345");
+
+    let fileUnknownResp = immToStr(sendRawOnce(
+        port,
+        "GET /file-unknown-len HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"nope\"\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("file_unknown_len_200", strContains(fileUnknownResp, "HTTP/1.1 200 OK"));
+    assertEq("file_unknown_len_body", strSlice(fileUnknownResp, findHeaderEnd(fileUnknownResp), strLen(fileUnknownResp)), staticContent);
 
     // (3) Existing ETag-less 200 text route + If-None-Match: * -> 304 + Vary BOTH WITH and WITHOUT Accept-Encoding (404 stays 404)
     let plainNoEtagStar = immToStr(sendRawOnce(

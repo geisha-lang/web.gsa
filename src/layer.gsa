@@ -17,11 +17,11 @@ use compress.{Bytes as CompBytes, MkBytes as CompMkBytes, bytesFromString, gzipC
 use crypto.{hmacSha256Hex, constantTimeEq, base64UrlEncodeNoPad, base64UrlDecode}
 use web.core.{
     Method, Get, Head, Options, Headers, RequestParts, Request, Response, ResponseBody,
-    BodyEmpty, BodyText, BodyBytes, BodyFile,
+    BodyEmpty, BodyText, BodyBytes,
     ApiError, Unauthorized,
     Layer, IntoResponse, intoResponse,
     headersGet, headersGetAll, headersHas, headersSet, headersRemove,
-    isBodylessStatus,
+    isBodylessStatus, stringToImmBytes,
     methodToString, requestExtension, requestSetExtension, requestSetHeader,
     responseEmpty, responseSetHeader,
 }
@@ -498,8 +498,48 @@ def sliceImmBytesRange(bs: ImmArray Int, start: Int64, partLen: Int64): ImmArray
     arrayFreeze(out)
 }
 
-/// Evaluate `Range` / `If-Range` locally against an already-fetched `200` representation
-/// (carrying `Vary: Accept-Encoding` when applicable) without ever re-invoking `next`.
+def applyLocalRangeOnBytes(
+    baseHdrs: Headers,
+    bs: ImmArray Int,
+    rangeHdr: String,
+    fallbackResp: Response,
+): Response = {
+    let totalSz = intToI64(immArrayLen(bs));
+    match parseGzipByteRange(rangeHdr, totalSz) {
+        GzipRangeIgnore -> fallbackResp,
+        GzipRangeUnsatisfiable -> Response {
+            status: 416,
+            headers: headersSet(
+                headersRemove(baseHdrs, "content-length"),
+                "content-range",
+                "bytes */" + i64ToStr(totalSz),
+            ),
+            body: BodyEmpty,
+        },
+        GzipRangeMatched { start, endInc } -> {
+            let partLen = endInc - start + intToI64(1);
+            let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(totalSz);
+            let h206 = headersSet(
+                headersSet(baseHdrs, "content-range", cr),
+                "content-length",
+                i64ToStr(partLen),
+            );
+            Response {
+                status: 206,
+                headers: h206,
+                body: BodyBytes(sliceImmBytesRange(bs, start, partLen)),
+            }
+        },
+    }
+}
+
+/// Evaluate `Range` / `If-Range` locally against an already-fetched uncompressed `200`
+/// representation without ever re-invoking `next`.
+///
+/// - `BodyText(s)` is sliced on raw UTF-8 bytes and returned as `BodyBytes` so mid-codepoint
+///   byte ranges stay lossless across native, JS, and Wasm-GC targets.
+/// - `BodyFile` (including sub-slices with `offset > 0` or unknown `length < 0`), `BodyStream`,
+///   and `BodyUpgrade` ignore `Range` and return the intact `200` representation.
 def tryApplyLocalRange(req: Request, respBase: Response, fallbackResp: Response): Response = {
     let acceptsBytesRange = match headersGet(respBase.headers, "accept-ranges") {
         Some(ar) -> asciiLower(trimOws(ar)) == "bytes",
@@ -511,91 +551,8 @@ def tryApplyLocalRange(req: Request, respBase: Response, fallbackResp: Response)
         match headersGet(req.parts.headers, "range") {
             None -> fallbackResp,
             Some(rangeHdr) -> match respBase.body {
-                BodyBytes(bs) -> {
-                    let totalSz = intToI64(immArrayLen(bs));
-                    match parseGzipByteRange(rangeHdr, totalSz) {
-                        GzipRangeIgnore -> fallbackResp,
-                        GzipRangeUnsatisfiable -> Response {
-                            status: 416,
-                            headers: headersSet(
-                                headersRemove(respBase.headers, "content-length"),
-                                "content-range",
-                                "bytes */" + i64ToStr(totalSz),
-                            ),
-                            body: BodyEmpty,
-                        },
-                        GzipRangeMatched { start, endInc } -> {
-                            let partLen = endInc - start + intToI64(1);
-                            let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(totalSz);
-                            let h206 = headersSet(
-                                headersSet(respBase.headers, "content-range", cr),
-                                "content-length",
-                                i64ToStr(partLen),
-                            );
-                            Response {
-                                status: 206,
-                                headers: h206,
-                                body: BodyBytes(sliceImmBytesRange(bs, start, partLen)),
-                            }
-                        },
-                    }
-                },
-                BodyText(s) -> {
-                    let totalSz = intToI64(strLen(s));
-                    match parseGzipByteRange(rangeHdr, totalSz) {
-                        GzipRangeIgnore -> fallbackResp,
-                        GzipRangeUnsatisfiable -> Response {
-                            status: 416,
-                            headers: headersSet(
-                                headersRemove(respBase.headers, "content-length"),
-                                "content-range",
-                                "bytes */" + i64ToStr(totalSz),
-                            ),
-                            body: BodyEmpty,
-                        },
-                        GzipRangeMatched { start, endInc } -> {
-                            let partLen = endInc - start + intToI64(1);
-                            let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(totalSz);
-                            let h206 = headersSet(
-                                headersSet(respBase.headers, "content-range", cr),
-                                "content-length",
-                                i64ToStr(partLen),
-                            );
-                            Response {
-                                status: 206,
-                                headers: h206,
-                                body: BodyText(strSlice(s, i64ToInt(start), i64ToInt(start + partLen))),
-                            }
-                        },
-                    }
-                },
-                BodyFile { path, offset, length } ->
-                    match parseGzipByteRange(rangeHdr, length) {
-                        GzipRangeIgnore -> fallbackResp,
-                        GzipRangeUnsatisfiable -> Response {
-                            status: 416,
-                            headers: headersSet(
-                                headersRemove(respBase.headers, "content-length"),
-                                "content-range",
-                                "bytes */" + i64ToStr(length),
-                            ),
-                            body: BodyEmpty,
-                        },
-                        GzipRangeMatched { start, endInc } -> {
-                            let partLen = endInc - start + intToI64(1);
-                            let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(length);
-                            let h206 = headersSet(
-                                headersSet(respBase.headers, "content-range", cr),
-                                "content-length",
-                                i64ToStr(partLen),
-                            );
-                            Response {
-                                status: 206,
-                                headers: h206,
-                                body: BodyFile { path: path, offset: offset + start, length: partLen },
-                            }
-                        },
-                    },
+                BodyBytes(bs) -> applyLocalRangeOnBytes(respBase.headers, bs, rangeHdr, fallbackResp),
+                BodyText(s) -> applyLocalRangeOnBytes(respBase.headers, stringToImmBytes(s), rangeHdr, fallbackResp),
                 BodyEmpty ->
                     match parseGzipByteRange(rangeHdr, intToI64(0)) {
                         GzipRangeIgnore -> fallbackResp,
@@ -629,33 +586,30 @@ def finishUncompressedOnce(
         respBase
     }
 
+/// Complete a request whose selected representation is the gzip-compressed representation
+/// (`Content-Encoding: gzip`, derived `W/"...-gzip"` ETag, `Vary: Accept-Encoding`).
+/// Per RFC 9110 §14.2, once the compressed representation is selected and `If-None-Match` misses,
+/// `Range` is ignored and the full compressed `200` representation is returned (never mixing a
+/// gzip ETag check with an uncompressed byte-range slice).
 def finishCompressedOnce(
     req: Request,
-    deferRange: Bool,
     respVary: Response,
     gzArr: ImmArray Int,
 ): Response = {
     let gzHdrs = applyGzipHeaders(respVary.headers, immArrayLen(gzArr));
     if (isIfNoneMatchHit(req.parts.method, req.parts.headers, respVary.status, gzHdrs)) {
         toNotModifiedResponse(gzHdrs)
+    } else if (req.parts.method == Head) {
+        Response {
+            status: respVary.status,
+            headers: gzHdrs,
+            body: BodyEmpty,
+        }
     } else {
-        let fullGz = if (req.parts.method == Head) {
-            Response {
-                status: respVary.status,
-                headers: gzHdrs,
-                body: BodyEmpty,
-            }
-        } else {
-            Response {
-                status: respVary.status,
-                headers: gzHdrs,
-                body: BodyBytes(gzArr),
-            }
-        };
-        if (deferRange && req.parts.method == Get && respVary.status == 200) {
-            tryApplyLocalRange(req, respVary, fullGz)
-        } else {
-            fullGz
+        Response {
+            status: respVary.status,
+            headers: gzHdrs,
+            body: BodyBytes(gzArr),
         }
     }
 }
@@ -691,7 +645,7 @@ def processGzipOnce(
                 } else {
                     match gzipCompressLevel(bytesFromString(s), cfg.level) {
                         Err(_) -> finishUncompressedOnce(req, deferRange, respVary),
-                        Ok(gz) -> finishCompressedOnce(req, deferRange, respVary, compBytesToImmArray(gz)),
+                        Ok(gz) -> finishCompressedOnce(req, respVary, compBytesToImmArray(gz)),
                     }
                 }
             },
@@ -702,7 +656,7 @@ def processGzipOnce(
                 } else {
                     match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
                         Err(_) -> finishUncompressedOnce(req, deferRange, respVary),
-                        Ok(gz) -> finishCompressedOnce(req, deferRange, respVary, compBytesToImmArray(gz)),
+                        Ok(gz) -> finishCompressedOnce(req, respVary, compBytesToImmArray(gz)),
                     }
                 }
             },

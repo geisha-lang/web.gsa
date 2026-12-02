@@ -170,6 +170,11 @@ def testGzipAndBearerAuth(): Void = {
             let r0 = responseText(206, big);
             responseSetHeader(r0, "content-range", "bytes 0-79/100")
         }),
+        get("/utf8-small", () -> {
+            let r0 = responseText(200, "你好");
+            let r1 = responseSetHeader(r0, "accept-ranges", "bytes");
+            responseSetHeader(r1, "etag", "\"u1\"")
+        }),
     ]) {
         Ok(r) -> r,
         Err(e) -> panic(e),
@@ -188,7 +193,17 @@ def testGzipAndBearerAuth(): Void = {
     let rPartial = testRequest(gzEdgeClient, Get, "/partial", aeHdr, "");
     assertEqInt("gz_206_status", rPartial.status, 206);
     assertTrue("gz_206_no_ce", match testRespHeader(rPartial, "content-encoding") { None -> true, Some(_) -> false });
-    assertEq("gz_206_vary", match testRespHeader(rPartial, "vary") { Some(v) -> v, None -> "" }, "Accept-Encoding")
+    assertEq("gz_206_vary", match testRespHeader(rPartial, "vary") { Some(v) -> v, None -> "" }, "Accept-Encoding");
+
+    let utf8Hdrs = headersSet(
+        headersSet(aeHdr, "if-none-match", "\"nope\""),
+        "range",
+        "bytes=0-0",
+    );
+    let rUtf8Range = testRequest(gzEdgeClient, Get, "/utf8-small", utf8Hdrs, "");
+    assertEqInt("gz_utf8_range_206", rUtf8Range.status, 206);
+    assertEqInt("gz_utf8_range_len", immArrayLen(rUtf8Range.bodyBytes), 1);
+    assertEqInt("gz_utf8_range_byte", immArrayGet(rUtf8Range.bodyBytes, 0), 228)
 }
 
 def testWorkerAdapter(): Void = {
