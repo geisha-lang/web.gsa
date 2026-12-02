@@ -27,6 +27,7 @@ use std.sync.{
     MVar, mvarNew, mvarTake, mvarPut,
     Chan, chanNew, chanSend, chanRecv, chanTryRecv, chanClose,
 }
+use std.task.{spawn}
 use sys.ffi.{dlSymDefault, offset64, withStr, withStack, ptrToStrOpt}
 use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, withMmap}
 use sys.net.{
@@ -147,10 +148,12 @@ def unregisterActiveConn(reg: MVar (List ActiveConn), connId: Int): Void = {
     mvarPut(reg, listRev(@kept))
 }
 
+/// Hold `activeReg` lock across all `cancelActiveConn` (`tcpShutdown(ShutdownBoth)`) calls.
+/// Because every worker MUST acquire `activeReg` to unregister its entry BEFORE calling `tcpClose`,
+/// this strictly serializes `tcpShutdown` vs `tcpClose` and eliminates any fd-reuse race.
 def cancelAllActiveConns(reg: MVar (List ActiveConn)): Void = {
-    let snapshot = mvarTake(reg);
-    mvarPut(reg, snapshot);
-    let it = cell snapshot;
+    let cur = mvarTake(reg);
+    let it = cell cur;
     while (match @it { Nil -> false, Cons(_, _) -> true }) {
         match @it {
             Nil -> (),
@@ -159,7 +162,8 @@ def cancelAllActiveConns(reg: MVar (List ActiveConn)): Void = {
                 cancelActiveConn(ac)
             },
         }
-    }
+    };
+    mvarPut(reg, cur)
 }
 
 /// Thread-safe, `Send`-safe graceful shutdown handle for a running server.
@@ -203,6 +207,8 @@ pub data RunningServer {
         shutdown: ShutdownHandle,
         shutdownGraceMs: Int,
         shutdownDeadlineMs: MVar Int64,
+        shutdownLock: MVar Void,
+        shutdownCached: MVar (Option ShutdownStatus),
         activeConns: AtomicInt,
         activeReg: MVar (List ActiveConn),
         doneChan: Chan ShutdownStatus,
@@ -214,46 +220,64 @@ pub data RunningServer {
 pub def runningServerPort(srv: RunningServer): Int = srv.port
 
 /// Initiate graceful shutdown and wait up to `shutdownGraceMs` (single shared deadline)
-/// for active connections to drain.
+/// for active connections to drain. Safe & idempotent when called multiple times:
+/// subsequent calls return the cached final `ShutdownStatus` without racing on `doneChan`.
 ///
 /// When the grace deadline expires, proactively requests cancellation (`tcpShutdown(ShutdownBoth)`
-/// without concurrent `tcpClose`, preserving unique fd ownership in each worker) and returns
+/// while holding `activeReg` for strict mutual exclusion with worker `tcpClose`) and returns
 /// `ShutdownTimedOut { remainingConns }` right on deadline while the accept Actor reaps remaining
-/// worker threads in the background once their handlers return.
+/// worker threads and then stops itself cleanly in the background.
 pub def stopServerGraceful(srv: RunningServer): ShutdownStatus = {
-    let grace = if (srv.shutdownGraceMs > 0) srv.shutdownGraceMs else 1000;
-    let deadline = monotonicMs() + intToI64(grace);
-    let prevDl = mvarTake(srv.shutdownDeadlineMs);
-    mvarPut(srv.shutdownDeadlineMs, if (prevDl > intToI64(0)) prevDl else deadline);
-    triggerShutdown(srv.shutdown);
-    let result: Cell (Option ShutdownStatus) = cell None;
-    while (match @result { None -> true, Some(_) -> false } && monotonicMs() < deadline) {
-        match chanTryRecv(srv.doneChan) {
-            Some(st) -> result <- Some(st),
-            None -> sleepMs(2),
-        }
-    };
-    match @result {
-        Some(ShutdownClean) -> {
-            actorStop(srv.acceptActor);
-            ShutdownClean
+    let _ = mvarTake(srv.shutdownLock);
+    let cached = mvarTake(srv.shutdownCached);
+    match cached {
+        Some(prevStatus) -> {
+            mvarPut(srv.shutdownCached, Some(prevStatus));
+            mvarPut(srv.shutdownLock, ());
+            prevStatus
         },
-        Some(ShutdownTimedOut { remainingConns }) ->
-            // Accept actor continues reaping remaining workers in the background; do not block here.
-            ShutdownTimedOut { remainingConns: remainingConns },
         None -> {
-            cancelAllActiveConns(srv.activeReg);
-            match chanTryRecv(srv.doneChan) {
+            mvarPut(srv.shutdownCached, None);
+            let grace = if (srv.shutdownGraceMs > 0) srv.shutdownGraceMs else 1000;
+            let now = monotonicMs();
+            let prevDl = mvarTake(srv.shutdownDeadlineMs);
+            let deadline = if (prevDl > intToI64(0)) prevDl else now + intToI64(grace);
+            mvarPut(srv.shutdownDeadlineMs, deadline);
+            triggerShutdown(srv.shutdown);
+            let result: Cell (Option ShutdownStatus) = cell None;
+            while (match @result { None -> true, Some(_) -> false } && monotonicMs() < deadline) {
+                match chanTryRecv(srv.doneChan) {
+                    Some(st) -> result <- Some(st),
+                    None -> sleepMs(2),
+                }
+            };
+            let finalStatus = match @result {
                 Some(ShutdownClean) -> {
                     actorStop(srv.acceptActor);
                     ShutdownClean
                 },
-                Some(st) -> st,
+                Some(ShutdownTimedOut { remainingConns }) ->
+                    // Background reaper joins remaining workers and stops acceptActor cleanly.
+                    ShutdownTimedOut { remainingConns: remainingConns },
                 None -> {
-                    let rem = atomicLoad(srv.activeConns);
-                    ShutdownTimedOut { remainingConns: if (rem > 0) rem else 1 }
+                    cancelAllActiveConns(srv.activeReg);
+                    match chanTryRecv(srv.doneChan) {
+                        Some(ShutdownClean) -> {
+                            actorStop(srv.acceptActor);
+                            ShutdownClean
+                        },
+                        Some(st) -> st,
+                        None -> {
+                            let rem = atomicLoad(srv.activeConns);
+                            ShutdownTimedOut { remainingConns: if (rem > 0) rem else 1 }
+                        },
+                    }
                 },
-            }
+            };
+            let _ = mvarTake(srv.shutdownCached);
+            mvarPut(srv.shutdownCached, Some(finalStatus));
+            mvarPut(srv.shutdownLock, ());
+            finalStatus
         },
     }
 }
@@ -358,6 +382,23 @@ def bufReaderFill(stream, r: BufReader, chunkSize: Int): (ByteStream s) => (s, B
                 r.tail <- base + n;
                 Ok(n)
             },
+    }
+}
+
+/// Check raw buffered bytes at `r.head` for `"HEAD "` prefix so early `readRequestHeadBlock`
+/// errors (431 header too large, 400 invalid control byte) preserve `HEAD` body suppression.
+def bufReaderStartsWithHead(r: BufReader): Bool = {
+    let avail = bufReaderAvailable(r);
+    if (avail < 5) {
+        false
+    } else {
+        let h = @(r.head);
+        let arr = @(r.buf);
+        (arrayGet(arr, h) & 255) == 72
+            && (arrayGet(arr, h + 1) & 255) == 69
+            && (arrayGet(arr, h + 2) & 255) == 65
+            && (arrayGet(arr, h + 3) & 255) == 68
+            && (arrayGet(arr, h + 4) & 255) == 32
     }
 }
 
@@ -789,10 +830,51 @@ def wsJoinByteChunksRev(chunksRev: List (ImmArray Int), totalBytes: Int): ImmArr
     arrayFreeze(out)
 }
 
+/// RFC 6455 §7.4.1 + IANA registered WebSocket close status codes
+/// (`1000..1003`, `1007..1014` including `1012 Service Restart`, `1013 Try Again Later`,
+/// `1014 Bad Gateway`, plus private/application range `3000..4999`).
 def wsIsValidCloseCode(code: Int): Bool =
     (code >= 1000 && code <= 1003)
-    || (code >= 1007 && code <= 1011)
+    || (code >= 1007 && code <= 1014)
     || (code >= 3000 && code <= 4999)
+
+/// Truncate a valid UTF-8 byte array to at most `maxBytes` strictly on a UTF-8 code-point boundary
+/// so multi-byte characters are never split in half.
+pub def utf8TruncateBytes(bs: ImmArray Int, maxBytes: Int): ImmArray Int = {
+    let n = immArrayLen(bs);
+    if (maxBytes <= 0) {
+        arrayFreeze(arrayNew(0, 0))
+    } else if (n <= maxBytes) {
+        bs
+    } else {
+        let i = cell 0;
+        let lastGood = cell 0;
+        let stop = cell false;
+        while (@i < n && !@stop) {
+            let idx = @i;
+            let b0 = immArrayGet(bs, idx) & 255;
+            let step = if (b0 <= 0x7F) 1
+                else if (b0 >= 0xC2 && b0 <= 0xDF) 2
+                else if (b0 >= 0xE0 && b0 <= 0xEF) 3
+                else if (b0 >= 0xF0 && b0 <= 0xF4) 4
+                else 1;
+            if (idx + step > maxBytes || idx + step > n) {
+                stop <- true
+            } else {
+                lastGood <- idx + step;
+                i <- idx + step
+            }
+        };
+        let cut = @lastGood;
+        let out = arrayNew(cut, 0);
+        let k = cell 0;
+        while (@k < cut) {
+            arraySet(out, @k, immArrayGet(bs, @k) & 255);
+            k <- @k + 1
+        };
+        arrayFreeze(out)
+    }
+}
 
 /// Write an unmasked RFC 6455 server-role WebSocket frame with arbitrary raw payload bytes.
 def wsSendFrameRaw(
@@ -830,23 +912,58 @@ def wsSendFrameRaw(
     streamWritePtr(stream, p, total)
 }
 
+/// Write an RFC 6455 control frame (`Ping` / `Pong`) enforcing the 125-byte payload limit (RFC 6455 §5.5).
+def wsSendControlFrameRaw(
+    stream,
+    opcode: Int,
+    payload: ImmArray Int,
+): (ByteStream s) => (s, Int, ImmArray Int) -> Result Void String =
+    if (immArrayLen(payload) > 125) {
+        Err("WebSocket control frame payload exceeds 125-byte RFC 6455 limit")
+    } else {
+        wsSendFrameRaw(stream, opcode, payload)
+    }
+
+/// Write an RFC 6455 UTF-8 text frame from raw bytes (preserving embedded `U+0000` after UTF-8 check).
+def wsSendTextBytesRaw(
+    stream,
+    payload: ImmArray Int,
+): (ByteStream s) => (s, ImmArray Int) -> Result Void String =
+    if (!isValidUtf8Bytes(payload)) {
+        Err("invalid UTF-8 bytes for outbound WebSocket text frame")
+    } else {
+        wsSendFrameRaw(stream, 1, payload)
+    }
+
+/// Write an RFC 6455 Close frame from raw UTF-8 reason bytes (preserving `U+0000` and truncating
+/// strictly on a UTF-8 code-point boundary to `<= 123` bytes).
+def wsSendCloseBytesRaw(
+    stream,
+    code: Int,
+    reasonBytes: ImmArray Int,
+): (ByteStream s) => (s, Int, ImmArray Int) -> Result Void String =
+    if (!isValidUtf8Bytes(reasonBytes)) {
+        Err("invalid UTF-8 bytes for outbound WebSocket close reason")
+    } else {
+        let trunc = utf8TruncateBytes(reasonBytes, 123);
+        let rLen = immArrayLen(trunc);
+        let arr = arrayNew(2 + rLen, 0);
+        arraySet(arr, 0, (code >>> 8) & 255);
+        arraySet(arr, 1, code & 255);
+        let i = cell 0;
+        while (@i < rLen) {
+            arraySet(arr, 2 + @i, immArrayGet(trunc, @i) & 255);
+            i <- @i + 1
+        };
+        wsSendFrameRaw(stream, 8, arrayFreeze(arr))
+    }
+
 def wsSendCloseRaw(
     stream,
     code: Int,
     reason: String,
-): (ByteStream s) => (s, Int, String) -> Result Void String = {
-    let rBytes = stringToImmBytes(reason);
-    let rLen = if (immArrayLen(rBytes) > 123) 123 else immArrayLen(rBytes);
-    let arr = arrayNew(2 + rLen, 0);
-    arraySet(arr, 0, (code >>> 8) & 255);
-    arraySet(arr, 1, code & 255);
-    let i = cell 0;
-    while (@i < rLen) {
-        arraySet(arr, 2 + @i, immArrayGet(rBytes, @i) & 255);
-        i <- @i + 1
-    };
-    wsSendFrameRaw(stream, 8, arrayFreeze(arr))
-}
+): (ByteStream s) => (s, Int, String) -> Result Void String =
+    wsSendCloseBytesRaw(stream, code, stringToImmBytes(reason))
 
 def wsReadSingleFrame(
     stream,
@@ -953,7 +1070,7 @@ def wsDeliverAssembledData(
         let _ = wsSendCloseRaw(stream, 1007, "invalid UTF-8 in text frame");
         Err("invalid UTF-8 in WebSocket text frame")
     } else {
-        Ok(WsFrameText(immBytesToString(fullBytes)))
+        Ok(WsFrameText { text: immBytesToString(fullBytes), rawBytes: fullBytes })
     }
 
 def wsServerRecvMessage(
@@ -1000,12 +1117,20 @@ def wsServerRecvMessage(
                                 out <- Err("invalid UTF-8 in WebSocket close reason");
                                 done <- true
                             } else {
-                                out <- Ok(WsFrameClose(code, immBytesToString(reasonBytes)));
+                                out <- Ok(WsFrameClose {
+                                    code: code,
+                                    reason: immBytesToString(reasonBytes),
+                                    reasonBytes: reasonBytes,
+                                });
                                 done <- true
                             }
                         }
                     } else {
-                        out <- Ok(WsFrameClose(1000, ""));
+                        out <- Ok(WsFrameClose {
+                            code: 1000,
+                            reason: "",
+                            reasonBytes: arrayFreeze(arrayNew(0, 0)),
+                        });
                         done <- true
                     }
                 } else if (opcode == 9) {
@@ -1192,8 +1317,32 @@ data FileWriteOutcome {
     FilePostHeadIoErr(String),
 }
 
-/// Atomically open `path` via `withMmap`, verify the real mapped length against the requested
-/// `(offset, length)` BEFORE writing any HTTP status line, then write headers + exact mapped bytes.
+/// Parse the `/<total>` numeric suffix from a `Content-Range: bytes <start>-<end>/<total>` header.
+def parseContentRangeTotal(cr: String): Option Int64 = {
+    let n = strLen(cr);
+    let slash = cellNew(-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(cr, @i) == 47) {
+            slash <- @i
+        } else ();
+        i <- @i + 1
+    };
+    let s = @slash;
+    if (s < 0 || s + 1 >= n) {
+        None
+    } else {
+        let tail = trimOws(strSlice(cr, s + 1, n));
+        match parseInt64(tail) {
+            Ok(v) if (v >= intToI64(0)) -> Some(v),
+            _ -> None,
+        }
+    }
+}
+
+/// Atomically open `path` via `withMmap`, verify the real mapped length against BOTH the requested
+/// `(offset, length)` AND any pre-declared `Content-Range` total (`mappedLen == expectedTotalSize`)
+/// BEFORE writing any HTTP status line, then write headers + exact mapped bytes.
 ///
 /// Strictly separates pre-head failures (returns a clean `500`) from post-head socket I/O failures
 /// (returns `Err(e)` to terminate the TCP connection immediately without appending a second status line).
@@ -1207,6 +1356,10 @@ def writeFileResponseAtomic(
     wantKeepAlive: Bool,
 ): (ByteStream s) => (s, Method, Response, String, Int64, Int64, Bool) -> Result Bool String = {
     let cleanHdrs = headersRemove(resp.headers, "transfer-encoding");
+    let expectedCrTotal = match headersGet(cleanHdrs, "content-range") {
+        Some(cr) -> parseContentRangeTotal(cr),
+        None -> None,
+    };
     if (length == intToI64(0) && offset == intToI64(0)) {
         // Fast path for empty 0-byte files (mmap on 0-length files may fail on some OSes)
         let h0 = headersSet(cleanHdrs, "content-length", "0");
@@ -1216,8 +1369,21 @@ def writeFileResponseAtomic(
     } else {
         let mmapRes = withMmap(path, (mm: Mmap) -> {
             let fileLen = mm.len;
+            let crTotalMismatch = match expectedCrTotal {
+                Some(expTot) -> fileLen != expTot,
+                None -> false,
+            };
+            // For 200 full-file responses with a pre-declared length (e.g. from static serving),
+            // require exact mapped length match so ETag/Content-Length never disagree with mapped bytes.
+            let fullLenMismatch = resp.status == 200
+                && offset == intToI64(0)
+                && length >= intToI64(0)
+                && headersHas(cleanHdrs, "etag")
+                && fileLen != length;
             let exactRequired = resp.status == 206 || offset > intToI64(0);
-            if (offset < intToI64(0) || offset > fileLen) {
+            if (crTotalMismatch || fullLenMismatch) {
+                FilePreHeadErr("file total size changed before response transmission")
+            } else if (offset < intToI64(0) || offset > fileLen) {
                 FilePreHeadErr("file range offset out of bounds after mmap")
             } else {
                 let avail = fileLen - offset;
@@ -1286,11 +1452,13 @@ def runWsUpgrade(
     let wsState = wsRecvStateNew();
     let uconn = UpgradeConn {
         recv: () -> wsServerRecvMessage(stream, wsState),
-        sendText: txt -> wsSendFrameRaw(stream, 1, stringToImmBytes(txt)),
+        sendText: txt -> wsSendTextBytesRaw(stream, stringToImmBytes(txt)),
+        sendTextBytes: bs -> wsSendTextBytesRaw(stream, bs),
         sendBinary: bs -> wsSendFrameRaw(stream, 2, bs),
-        sendPing: bs -> wsSendFrameRaw(stream, 9, bs),
-        sendPong: bs -> wsSendFrameRaw(stream, 10, bs),
+        sendPing: bs -> wsSendControlFrameRaw(stream, 9, bs),
+        sendPong: bs -> wsSendControlFrameRaw(stream, 10, bs),
         sendClose: (code, reason) -> wsSendCloseRaw(stream, code, reason),
+        sendCloseBytes: (code, rbs) -> wsSendCloseBytesRaw(stream, code, rbs),
         // Connection close is owned exclusively by the server loop to prevent double-close.
         close: () -> (),
     };
@@ -1589,7 +1757,8 @@ def serveStreamLoop(
             HeadEof -> alive <- false,
             HeadError(pe) -> {
                 if (!isCancelled()) {
-                    let _ = writeResponse(stream, Get, 1, protoErrorResponse(pe), false);
+                    let earlyMethod = if (bufReaderStartsWithHead(reader)) Head else Get;
+                    let _ = writeResponse(stream, earlyMethod, 1, protoErrorResponse(pe), false);
                     ()
                 } else ();
                 alive <- false
@@ -1981,9 +2150,12 @@ pub def (Service svc Request Response, Send svc) => startServer(
         listener: listener,
     };
     let doneChan: Chan ShutdownStatus = chanNew(1);
+    let reapChan: Chan Bool = chanNew(1);
+    let shutdownLock: MVar Void = mvarNew(());
+    let shutdownCached: MVar (Option ShutdownStatus) = mvarNew(None);
     let acceptActor: Actor Void = actorSpawn(() -> ());
     actorSend(acceptActor, _ -> {
-        let _ = runAcceptLoop(
+        let status = runAcceptLoop(
             listener,
             req -> call(svc, req),
             cfg,
@@ -1994,13 +2166,26 @@ pub def (Service svc Request Response, Send svc) => startServer(
             shutdownDeadlineMs,
             Some(doneChan),
         );
-        ()
+        match status {
+            ShutdownTimedOut { remainingConns: _ } -> {
+                // Reap acceptActor on a separate 1-shot task once its mailbox callback finishes
+                let _ = spawn(() -> {
+                    let _ = chanRecv(reapChan);
+                    actorStop(acceptActor)
+                });
+                let _ = chanSend(reapChan, true);
+                ()
+            },
+            ShutdownClean -> (),
+        }
     });
     Ok(RunningServer {
         port: boundPort,
         shutdown: shutdownHandle,
         shutdownGraceMs: cfg.shutdownGraceMs,
         shutdownDeadlineMs: shutdownDeadlineMs,
+        shutdownLock: shutdownLock,
+        shutdownCached: shutdownCached,
         activeConns: activeConns,
         activeReg: activeReg,
         doneChan: doneChan,
@@ -2420,11 +2605,10 @@ def evalStaticWithSnapshot(
     if (ifNoneMatchMatches(parts.headers, etag)) {
         StaticEvalEmpty { status: 304, headers: baseHdrs }
     } else if (parts.method == Head) {
-        // RFC 9110 §14.2: Range is only defined for GET; HEAD ignores Range and returns full 200 metadata.
-        StaticEvalEmpty {
-            status: 200,
-            headers: headersSet(baseHdrs, "content-length", i64ToStr(totalSz)),
-        }
+        // RFC 9110 §14.2: Range is only defined for GET; HEAD ignores Range and returns the full
+        // representation so outer middleware (e.g. GzipLayer) can compute exact Content-Length /
+        // derived gzip ETag / 304 before outermost finalizeResponseForMethod strips the body.
+        staticEvalFull(200, headersSet(baseHdrs, "content-length", i64ToStr(totalSz)), src, totalSz)
     } else if (!ifRangeAllowsPartial(parts.headers, etag)) {
         staticEvalFull(200, headersSet(baseHdrs, "content-length", i64ToStr(totalSz)), src, totalSz)
     } else {
@@ -2541,10 +2725,17 @@ def serveStaticFileEval(rootDir: String, defaultFile: String, rawRelPath: String
 /// Serve a static file strictly inside `rootDir` using:
 /// - Z3-verified `resolveStaticPath` lexical traversal guard
 /// - Fail-closed POSIX `realpath` symlink root containment check
-/// - Single `withMmap` snapshot for files <= 16 MiB: SHA-256 content-digest strong `ETag`,
-///   `If-None-Match` (`304`), `HEAD` ignoring `Range` (`200`), `If-Range`, `Range` (`206`/`416`),
-///   and transmitted bytes ALL derived from the same mapped object
-/// - Streaming `BodyFile` with weak `ETag` (`W/"..."`) for files > 16 MiB (so `If-Range` never splices)
+/// - Single `withMmap` snapshot for files <= 16 MiB: `Send`-safe FIPS 180-4 SHA-256 strong `ETag`,
+///   `If-None-Match` (`304`), `HEAD` ignoring `Range` (`200`, compatible with `GzipLayer`),
+///   `If-Range`, `Range` (`206`/`416`), and transmitted bytes ALL derived from one mapped object
+/// - Streaming `BodyFile` with weak `ETag` (`W/"..."`) for files > 16 MiB, verifying
+///   `mappedLen == expectedTotalSize` before writing any HTTP status line (aborting with `500`
+///   if the file grew or shrank so `206 Content-Range` never emits an inconsistent total length).
+///
+/// Platform boundary note: Geisha's `sys.fs.withMmap` currently opens files by path rather than
+/// an `openat(O_NOFOLLOW)` file descriptor, so while canonical `realpath` containment and pre-head
+/// length consistency are enforced, a microsecond-window kernel directory swap between `realpath`
+/// and `withMmap` cannot be prevented until fd-based `openat` + `mmap(fd)` primitives are added.
 pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String, parts: RequestParts): Response =
     match serveStaticFileEval(rootDir, defaultFile, rawRelPath, parts) {
         Err(apiErr) -> intoResponse(apiErr),

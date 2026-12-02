@@ -22,10 +22,11 @@ use sys.time.{nowMs, monotonicMs, sleepMs}
 use compress.{MkBytes as CompMkBytes, gzipDecompress, bytesToString}
 use net.ws.{WsText, WsPing, WsPong, WsClose, wsConnect, wsSendTextMasked, wsRecv, wsSendClose, wsClose}
 use web.core.{
-    RequestParts, Response, Json, Path, Text, Bytes,
+    RequestParts, Response, BodyFile, Json, Path, Text, Bytes,
     WsFrameText, WsFrameBinary, WsFramePing, WsFrameClose, UpgradeConn,
     FromJson, ToJson,
-    headersGet, responseEmpty, responseText, responseSetHeader, sseResponse, sseData, sseEvent,
+    headersEmpty, headersGet, headersSet, isValidUtf8Bytes, stringToImmBytes,
+    responseEmpty, responseText, responseSetHeader, sseResponse, sseData, sseEvent,
     get, post, head, with, buildRouter, routerLayer,
 }
 use web.layer.{gzipLayer, signBearerToken, bearerAuthLayer, corsLayerDefault}
@@ -33,7 +34,7 @@ use web.request_id.{uuidV7RequestIdLayer}
 use web.server.{
     ServerConfig, ShutdownStatus, ShutdownClean, ShutdownTimedOut,
     serverConfig, startServer, runningServerPort, stopServer, stopServerGraceful,
-    staticDirRoute, wsUpgrade, nextChunkBufCap,
+    staticDirRoute, wsUpgrade, nextChunkBufCap, utf8TruncateBytes,
 }
 use web.proto.{findHeaderEnd}
 
@@ -444,6 +445,12 @@ def testFullServer(): Void = {
     };
     let _ = run(command("ln", ["-s", outsideFile, tmpDir + "/escape.txt"]));
 
+    let bigStaticContent = "Compressible static file payload repeated repeated repeated repeated repeated repeated!";
+    match writeFile(tmpDir + "/big.txt", bigStaticContent) {
+        Ok(_) -> (),
+        Err(e) -> panic("writeFile big failed: " + e),
+    };
+    let staleRangeFile = tmpDir + "/hello.txt";
     let secret = "server-test-secret";
     let baseRouter = match buildRouter((), [
         get("/ping", () -> "pong"),
@@ -452,6 +459,15 @@ def testFullServer(): Void = {
         get("/empty204", () -> (204, "should-never-appear-on-wire")),
         get("/reset205", () -> (205, "should-never-appear-on-wire")),
         get("/raw101", () -> responseEmpty(101)),
+        get("/stale-206-file", () -> Response {
+            status: 206,
+            headers: headersSet(
+                headersSet(headersEmpty(), "content-range", "bytes 0-3/10"),
+                "content-length",
+                "4",
+            ),
+            body: BodyFile { path: staleRangeFile, offset: 0i64, length: 4i64 },
+        }),
         get("/bad-header", () -> responseSetHeader(responseText(200, "ok"), "x-evil", "good\r\nInjected: 1")),
         post("/echo", (Json(req): Json EchoReq) -> Json(EchoResp { echo: req.msg, doubled: req.n * 2 })),
         post("/chunked", (Text(body): Text) -> "chunked:" + body),
@@ -471,9 +487,27 @@ def testFullServer(): Void = {
             let running = cell true;
             while (@running) {
                 match conn.recv() {
-                    Ok(WsFrameText(txt)) -> {
-                        let _ = conn.sendText("ws-echo:" + txt);
-                        ()
+                    Ok(WsFrameText { text, rawBytes }) -> {
+                        if (immArrayLen(rawBytes) != strLen(text)) {
+                            // Embedded U+0000 present: echo exact raw UTF-8 bytes losslessly!
+                            let _ = conn.sendTextBytes(rawBytes);
+                            ()
+                        } else if (text == "__test_oversized_ping__") {
+                            let bigPing = arrayFreeze(arrayNew(126, 65));
+                            match conn.sendPing(bigPing) {
+                                Err(_) -> {
+                                    let _ = conn.sendText("oversized-ping-rejected");
+                                    ()
+                                },
+                                Ok(_) -> {
+                                    let _ = conn.sendText("oversized-ping-unexpected-ok");
+                                    ()
+                                },
+                            }
+                        } else {
+                            let _ = conn.sendText("ws-echo:" + text);
+                            ()
+                        }
                     },
                     Ok(WsFrameBinary(bs)) -> {
                         let _ = conn.sendBinary(bs);
@@ -483,8 +517,8 @@ def testFullServer(): Void = {
                         let _ = conn.sendPong(p);
                         ()
                     },
-                    Ok(WsFrameClose(_, _)) -> {
-                        let _ = conn.sendClose(1000, "bye");
+                    Ok(WsFrameClose { code, reason: _, reasonBytes }) -> {
+                        let _ = conn.sendCloseBytes(code, reasonBytes);
                         running <- false
                     },
                     _ -> running <- false,
@@ -972,9 +1006,132 @@ def testFullServer(): Void = {
     assertTrue("cap_clamp", match nextChunkBufCap(8i64, 15i64, 16i64) { Some(v) -> v == 16i64, None -> false });
     assertTrue("cap_exceed", match nextChunkBufCap(8i64, 17i64, 16i64) { None -> true, Some(_) -> false });
 
-    // 20. Clean graceful shutdown returns ShutdownClean
+    // 20. Astra v3 P1-2: BodyFile 206 with mismatched Content-Range total aborts BEFORE headers with 500
+    let stale206 = immToStr(sendRawOnce(port, "GET /stale-206-file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("stale_bodyfile_206_500", strContains(stale206, "HTTP/1.1 500 Internal Server Error"));
+    assertTrue("stale_bodyfile_no_206", !strContains(stale206, "206 Partial Content"));
+
+    // 21. Astra v3 P1-3 & P2-7: WS Text frame with U+0000 + Close reason with U+0000 + IANA 1012 + oversized Ping Err + UTF-8 char-boundary truncation
+    let wsNul = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("wsNul connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(wsNul, 2000);
+    let _ = tcpWrite(
+        wsNul,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    );
+    let wsNul101 = readOneHttpResponse(wsNul);
+    assertTrue("ws_nul_101", strContains(wsNul101, "HTTP/1.1 101 Switching Protocols"));
+    // Text frame containing valid UTF-8 with embedded U+0000: [65, 0, 66]
+    wsWriteRawClientBytesFrame(wsNul, true, 1, true, makeImmBytes([65, 0, 66]));
+    let (opTxtNul, gotTxtNul) = wsReadServerFrameBytes(wsNul);
+    assertTrue("ws_text_nul_op1", opTxtNul == 1);
+    assertTrue(
+        "ws_text_nul_exact3",
+        immArrayLen(gotTxtNul) == 3
+        && immArrayGet(gotTxtNul, 0) == 65
+        && immArrayGet(gotTxtNul, 1) == 0
+        && immArrayGet(gotTxtNul, 2) == 66,
+    );
+    // Outbound Ping > 125 bytes MUST return Err from sendPing
+    wsWriteRawClientFrame(wsNul, true, 1, true, "__test_oversized_ping__");
+    let (opOvPing, ovPingTxt) = wsReadServerFrameSimple(wsNul);
+    assertTrue("ws_ov_ping_op1", opOvPing == 1);
+    assertEq("ws_ov_ping_err", ovPingTxt, "oversized-ping-rejected");
+    // Close frame with IANA code 1012 (0x03F4) + embedded U+0000 reason [65, 0, 66]
+    wsWriteRawClientBytesFrame(wsNul, true, 8, true, makeImmBytes([0x03, 0xF4, 65, 0, 66]));
+    let (opCl1012, gotCl1012) = wsReadServerFrameBytes(wsNul);
+    assertTrue("ws_close_1012_op8", opCl1012 == 8);
+    assertTrue(
+        "ws_close_1012_exact",
+        immArrayLen(gotCl1012) == 5
+        && (((immArrayGet(gotCl1012, 0) << 8) | immArrayGet(gotCl1012, 1)) == 1012)
+        && immArrayGet(gotCl1012, 2) == 65
+        && immArrayGet(gotCl1012, 3) == 0
+        && immArrayGet(gotCl1012, 4) == 66,
+    );
+    tcpClose(wsNul);
+
+    // UTF-8 char-boundary truncation of multi-byte Close reason (3-byte Chinese chars never split)
+    let cnBuf = bufNew();
+    let ci = cell 0;
+    while (@ci < 50) {
+        bufPushByte(cnBuf, 0xE4);
+        bufPushByte(cnBuf, 0xBD);
+        bufPushByte(cnBuf, 0xA0);
+        ci <- @ci + 1
+    };
+    let cnBytes = stringToImmBytes(bufToString(cnBuf));
+    let trunc122 = utf8TruncateBytes(cnBytes, 122);
+    assertTrue("utf8_trunc_122_to_120", immArrayLen(trunc122) == 120);
+    assertTrue("utf8_trunc_valid", isValidUtf8Bytes(trunc122));
+
+    // 22. Astra v3 P2-5: readRequestHeadBlock errors (NUL 400 and oversized 431) preserve HEAD 0-byte body
+    let headNulPrefix = "HEAD /ping HTTP/1.1\r\nHost: a";
+    let headNulSuffix = "b\r\nConnection: close\r\n\r\n";
+    let hnArr = arrayNew(strLen(headNulPrefix) + 1 + strLen(headNulSuffix), 0);
+    let hi0 = cell 0;
+    while (@hi0 < strLen(headNulPrefix)) {
+        arraySet(hnArr, @hi0, strByteAt(headNulPrefix, @hi0));
+        hi0 <- @hi0 + 1
+    };
+    arraySet(hnArr, strLen(headNulPrefix), 0);
+    let hi1 = cell 0;
+    while (@hi1 < strLen(headNulSuffix)) {
+        arraySet(hnArr, strLen(headNulPrefix) + 1 + @hi1, strByteAt(headNulSuffix, @hi1));
+        hi1 <- @hi1 + 1
+    };
+    let headNulResp = immToStr(sendRawBytesOnce(port, arrayFreeze(hnArr)));
+    assertTrue("head_read_nul_400", strContains(headNulResp, "HTTP/1.1 400 Bad Request"));
+    assertEq("head_read_nul_empty_body", strSlice(headNulResp, findHeaderEnd(headNulResp), strLen(headNulResp)), "");
+
+    let bigHdrBuf = bufNew();
+    let bhi = cell 0;
+    while (@bhi < 20000) {
+        bufPushByte(bigHdrBuf, 97);
+        bhi <- @bhi + 1
+    };
+    let head431Resp = immToStr(sendRawOnce(
+        port,
+        "HEAD /ping HTTP/1.1\r\nHost: localhost\r\nX-Big: " + bufToString(bigHdrBuf) + "\r\n\r\n",
+    ));
+    assertTrue("head_read_431", strContains(head431Resp, "HTTP/1.1 431 Request Header Fields Too Large"));
+    assertEq("head_read_431_empty_body", strSlice(head431Resp, findHeaderEnd(head431Resp), strLen(head431Resp)), "");
+
+    // 23. Astra v3 P2-6: Static file + GzipLayer HEAD consistency & If-None-Match against derived gzip ETag -> 304
+    let gzGetBig = immToStr(sendRawOnce(
+        port,
+        "GET /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_get_200", strContains(gzGetBig, "HTTP/1.1 200 OK"));
+    assertTrue("gz_static_get_ce", strContains(gzGetBig, "content-encoding: gzip"));
+    let gzBigEtag = extractHeaderLineValue(gzGetBig, "etag: ");
+    let gzBigCl = extractHeaderLineValue(gzGetBig, "content-length: ");
+    assertTrue("gz_static_weak_etag", strContains(gzBigEtag, "-gzip\""));
+
+    let gzHeadBig = immToStr(sendRawOnce(
+        port,
+        "HEAD /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_head_200", strContains(gzHeadBig, "HTTP/1.1 200 OK"));
+    assertTrue("gz_static_head_ce", strContains(gzHeadBig, "content-encoding: gzip"));
+    assertEq("gz_static_head_etag_match", extractHeaderLineValue(gzHeadBig, "etag: "), gzBigEtag);
+    assertEq("gz_static_head_cl_match", extractHeaderLineValue(gzHeadBig, "content-length: "), gzBigCl);
+    assertEq("gz_static_head_empty_body", strSlice(gzHeadBig, findHeaderEnd(gzHeadBig), strLen(gzHeadBig)), "");
+
+    let gzInm304 = immToStr(sendRawOnce(
+        port,
+        "GET /static/big.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + gzBigEtag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("gz_static_inm_304", strContains(gzInm304, "HTTP/1.1 304 Not Modified"));
+    assertEq("gz_static_inm_304_empty", strSlice(gzInm304, findHeaderEnd(gzInm304), strLen(gzInm304)), "");
+
+    // 24. Clean graceful shutdown + idempotent repeated stopServerGraceful
     let stClean = stopServerGraceful(srv);
     assertTrue("shutdown_clean", match stClean { ShutdownClean -> true, ShutdownTimedOut { remainingConns: _ } -> false });
+    let stClean2 = stopServerGraceful(srv);
+    assertTrue("shutdown_clean_idempotent", match stClean2 { ShutdownClean -> true, ShutdownTimedOut { remainingConns: _ } -> false });
     let _ = removeFile(outsideFile);
     let _ = removeDirAll(tmpDir);
     ()
@@ -1050,7 +1207,12 @@ def testMaxReqAndBoundedShutdown(): Void = {
     let elapsed = monotonicMs() - t0;
     assertTrue("bounded_shutdown_timedout", match shutRes { ShutdownTimedOut { remainingConns } -> remainingConns >= 1, ShutdownClean -> false });
     assertTrue("bounded_shutdown_strict_deadline", elapsed < 100i64);
-    // Allow background reaper to finish joining worker cleanly after handler wakes
+    // Repeated stopServerGraceful must return the cached ShutdownTimedOut immediately (idempotent)
+    let tRepeat = monotonicMs();
+    let shutRes2 = stopServerGraceful(srv);
+    assertTrue("bounded_shutdown_idempotent", shutRes2 == shutRes);
+    assertTrue("bounded_shutdown_idempotent_fast", monotonicMs() - tRepeat < 25i64);
+    // Allow background reaper to finish joining workers and acceptActor cleanly after handler wakes
     sleepMs(300);
     assertTrue("cancelled_handler_skipped_write", atomicLoad(clientSawDone) == 0)
 }

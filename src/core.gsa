@@ -382,16 +382,17 @@ pub def requestWithPathParams(req: Request, params: List (String, String)): Requ
 
 /// Transport-agnostic WebSocket frame passed across `UpgradeConn` (zero `sys.net` dependency).
 ///
-/// - `WsFrameText` holds UTF-8 validated text payload (opcode 1)
+/// - `WsFrameText` holds UTF-8 validated text (`text` convenience string + lossless `rawBytes`
+///   preserving embedded `U+0000` bytes that native C-terminated strings truncate)
 /// - `WsFrameBinary` holds raw binary bytes (opcode 2), preserving `0x00` and non-UTF-8 octets
 /// - `WsFramePing` / `WsFramePong` hold arbitrary raw control-frame bytes (opcodes 9 / 10)
-/// - `WsFrameClose` holds close status code and UTF-8 validated reason (opcode 8)
+/// - `WsFrameClose` holds close status code and UTF-8 validated reason (`reason` + lossless `reasonBytes`)
 pub data WsFrame {
-    WsFrameText(String),
+    WsFrameText { text: String, rawBytes: ImmArray Int },
     WsFrameBinary(ImmArray Int),
     WsFramePing(ImmArray Int),
     WsFramePong(ImmArray Int),
-    WsFrameClose(Int, String),
+    WsFrameClose { code: Int, reason: String, reasonBytes: ImmArray Int },
 }
 
 def immBytesEq(a: ImmArray Int, b: ImmArray Int): Bool = {
@@ -414,24 +415,30 @@ def immBytesEq(a: ImmArray Int, b: ImmArray Int): Bool = {
 
 pub instance Eq WsFrame {
     def (==)(a, b) = match (a, b) {
-        (WsFrameText(x), WsFrameText(y)) -> x == y,
+        (WsFrameText { text: _, rawBytes: x }, WsFrameText { text: _, rawBytes: y }) -> immBytesEq(x, y),
         (WsFrameBinary(x), WsFrameBinary(y)) -> immBytesEq(x, y),
         (WsFramePing(x), WsFramePing(y)) -> immBytesEq(x, y),
         (WsFramePong(x), WsFramePong(y)) -> immBytesEq(x, y),
-        (WsFrameClose(c1, r1), WsFrameClose(c2, r2)) -> c1 == c2 && r1 == r2,
+        (WsFrameClose { code: c1, reason: _, reasonBytes: r1 }, WsFrameClose { code: c2, reason: _, reasonBytes: r2 }) ->
+            c1 == c2 && immBytesEq(r1, r2),
         _ -> false,
     }
 }
 
 /// Transport-agnostic upgraded WebSocket connection handle (RFC 6455 server role on native).
+///
+/// Includes lossless `sendTextBytes` and `sendCloseBytes` alongside `sendText` / `sendClose`
+/// so valid UTF-8 payloads containing `U+0000` can be echoed without C-string NUL truncation.
 pub data UpgradeConn {
     UpgradeConn {
         recv: () -> Result WsFrame String,
         sendText: (String) -> Result Void String,
+        sendTextBytes: (ImmArray Int) -> Result Void String,
         sendBinary: (ImmArray Int) -> Result Void String,
         sendPing: (ImmArray Int) -> Result Void String,
         sendPong: (ImmArray Int) -> Result Void String,
         sendClose: (Int, String) -> Result Void String,
+        sendCloseBytes: (Int, ImmArray Int) -> Result Void String,
         close: () -> Void,
     }
 }

@@ -16,11 +16,11 @@ use std.sync.{AtomicInt, atomicNew, atomicAdd}
 use compress.{Bytes as CompBytes, MkBytes as CompMkBytes, bytesFromString, gzipCompressLevel}
 use crypto.{hmacSha256Hex, constantTimeEq, base64UrlEncodeNoPad, base64UrlDecode}
 use web.core.{
-    Method, Options, Headers, Request, Response, ResponseBody,
+    Method, Get, Head, Options, Headers, Request, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes,
     ApiError, Unauthorized,
     Layer, IntoResponse, intoResponse,
-    headersGet, headersGetAll, headersHas, headersSet,
+    headersGet, headersGetAll, headersHas, headersSet, headersRemove,
     isBodylessStatus,
     methodToString, requestExtension, requestSetExtension, requestSetHeader,
     responseEmpty, responseSetHeader,
@@ -302,6 +302,82 @@ def compBytesToImmArray(cb: CompBytes): ImmArray Int = match cb {
         },
 }
 
+def stripWeakTagPrefix(tag: String): String = {
+    let t = trimOws(tag);
+    if (strStartsWith(t, "W/") || strStartsWith(t, "w/")) strSlice(t, 2, strLen(t))
+    else t
+}
+
+/// RFC 9110 §13.1.2 / §8.8.3 weak entity-tag list matcher for `If-None-Match` against a
+/// derived gzip ETag (`\` is an ordinary `etagc` character, not a quote escape).
+def gzipIfNoneMatchMatches(reqHdrs: Headers, derivedEtag: String): Bool = {
+    let curOpaque = stripWeakTagPrefix(derivedEtag);
+    let lines = headersGetAll(reqHdrs, "if-none-match");
+    let curLine = cell lines;
+    let matched = cell false;
+    while (match @curLine { Nil -> false, Cons(_, _) -> true } && !@matched) {
+        match @curLine {
+            Nil -> (),
+            Cons(line, restLines) -> {
+                curLine <- restLines;
+                let n = strLen(line);
+                let i = cell 0;
+                while (@i < n && !@matched) {
+                    let start = @i;
+                    let inQuote = cell false;
+                    let j = cell start;
+                    while (@j < n && (@inQuote || strByteAt(line, @j) != 44)) {
+                        if (strByteAt(line, @j) == 34) {
+                            inQuote <- !@inQuote
+                        } else ();
+                        j <- @j + 1
+                    };
+                    let item = trimOws(strSlice(line, start, @j));
+                    if (item == "*" || (strLen(item) > 0 && stripWeakTagPrefix(item) == curOpaque)) {
+                        matched <- true
+                    } else ();
+                    i <- if (@j < n) @j + 1 else n
+                }
+            },
+        }
+    };
+    @matched
+}
+
+def finishGzipResponse(req: Request, respVary: Response, gzArr: ImmArray Int): Response = {
+    let gzHdrs = applyGzipHeaders(respVary.headers, immArrayLen(gzArr));
+    let is304 = if (
+        respVary.status == 200
+        && (req.parts.method == Get || req.parts.method == Head)
+    ) {
+        match headersGet(gzHdrs, "etag") {
+            Some(gzEtag) -> gzipIfNoneMatchMatches(req.parts.headers, gzEtag),
+            None -> false,
+        }
+    } else {
+        false
+    };
+    if (is304) {
+        Response {
+            status: 304,
+            headers: headersRemove(gzHdrs, "content-length"),
+            body: BodyEmpty,
+        }
+    } else if (req.parts.method == Head) {
+        Response {
+            status: respVary.status,
+            headers: gzHdrs,
+            body: BodyEmpty,
+        }
+    } else {
+        Response {
+            status: respVary.status,
+            headers: gzHdrs,
+            body: BodyBytes(gzArr),
+        }
+    }
+}
+
 pub instance Layer GzipLayer s {
     def applyLayer(cfg: GzipLayer, next) = (req: Request, st) -> {
         let resp: Response = next(req, st);
@@ -326,14 +402,7 @@ pub instance Layer GzipLayer s {
                     } else {
                         match gzipCompressLevel(bytesFromString(s), cfg.level) {
                             Err(_) -> respVary,
-                            Ok(gz) -> {
-                                let gzArr = compBytesToImmArray(gz);
-                                Response {
-                                    status: respVary.status,
-                                    headers: applyGzipHeaders(respVary.headers, immArrayLen(gzArr)),
-                                    body: BodyBytes(gzArr),
-                                }
-                            },
+                            Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
                         }
                     }
                 },
@@ -344,14 +413,7 @@ pub instance Layer GzipLayer s {
                     } else {
                         match gzipCompressLevel(immBytesToCompBytes(bs), cfg.level) {
                             Err(_) -> respVary,
-                            Ok(gz) -> {
-                                let gzArr = compBytesToImmArray(gz);
-                                Response {
-                                    status: respVary.status,
-                                    headers: applyGzipHeaders(respVary.headers, immArrayLen(gzArr)),
-                                    body: BodyBytes(gzArr),
-                                }
-                            },
+                            Ok(gz) -> finishGzipResponse(req, respVary, compBytesToImmArray(gz)),
                         }
                     }
                 },
