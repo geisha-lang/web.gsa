@@ -6,12 +6,13 @@ use web.path.{
     isSafePathSegment, isSafeRelPath, normalizeStaticRelPath, resolveStaticPath,
 }
 use web.proto.{
-    ProtoError, ParsedRequestLine, RawHeader, BodyFraming,
+    ProtoError, TargetForm, OriginForm, AbsoluteForm, AuthorityForm, AsteriskForm,
+    ParsedRequestLine, RawHeader, BodyFraming,
     FramingEmpty, FramingContentLength, FramingChunked,
-    asciiLower, trimOws, isValidToken, isValidHeaderValue,
-    findHeaderEnd, findCrlf, parseRequestLine, parseHeaderLine,
+    asciiLower, trimOws, isValidToken, isValidHeaderValue, isValidHostValue, isValidChunkExt,
+    findHeaderEnd, findCrlf, parseRequestLine, parseHeaderLine, validateRequestHost,
     parseContentLengthStrict, parseContentLengthHeaderValue,
-    validateTransferEncodingChunked, resolveBodyFraming,
+    validateTransferEncodingChunked, resolveBodyFraming, resolveBodyFramingForVersion,
     parseChunkSizeLine, parseRequestHead,
 }
 
@@ -60,6 +61,9 @@ def testPathKernels(): Void = {
     assertTrue("safe_seg_bs", !isSafePathSegment("a\\b"));
     assertTrue("safe_rel_ok", isSafeRelPath("assets/css/main.css"));
     assertTrue("safe_rel_dotdot", !isSafeRelPath("assets/../secret"));
+    assertTrue("safe_rel_single_dot", !isSafeRelPath("."));
+    assertTrue("safe_rel_mid_dot", !isSafeRelPath("assets/./main.css"));
+    assertTrue("safe_rel_trail_dot", !isSafeRelPath("assets/."));
     assertTrue("safe_rel_lead_slash", !isSafeRelPath("/etc/passwd"));
     assertTrue("safe_rel_double_slash", !isSafeRelPath("a//b"));
 
@@ -100,10 +104,49 @@ def testProtoKernels(): Void = {
             assertEq("rl_method", rl.method, "POST");
             assertEq("rl_path", rl.path, "/api/users");
             assertEq("rl_query", rl.query, "active=true");
-            assertEqInt("rl_ver", rl.versionMinor, 1)
+            assertEqInt("rl_ver", rl.versionMinor, 1);
+            assertTrue("rl_origin_form", match rl.targetForm { OriginForm -> true, _ -> false })
         },
         Err(e) -> panic("rl failed: " + e.message),
     };
+    // Request-target forms (RFC 9112 §3.2)
+    match parseRequestLine("GET http://example.com:8080/api/v1?k=1 HTTP/1.1") {
+        Ok(rl) -> {
+            assertTrue("rl_abs_form", match rl.targetForm { AbsoluteForm -> true, _ -> false });
+            assertEq("rl_abs_path", rl.path, "/api/v1");
+            assertEq("rl_abs_query", rl.query, "k=1");
+            assertEq("rl_abs_auth", match rl.authority { Some(a) -> a, None -> "" }, "example.com:8080")
+        },
+        Err(e) -> panic("abs form failed: " + e.message),
+    };
+    match parseRequestLine("OPTIONS * HTTP/1.1") {
+        Ok(rl) -> assertTrue("rl_asterisk_ok", match rl.targetForm { AsteriskForm -> true, _ -> false }),
+        Err(e) -> panic("OPTIONS * failed: " + e.message),
+    };
+    assertTrue("rl_get_asterisk_400", match parseRequestLine("GET * HTTP/1.1") { Err(e) -> e.status == 400, Ok(_) -> false });
+    match parseRequestLine("CONNECT example.com:443 HTTP/1.1") {
+        Ok(rl) -> {
+            assertTrue("rl_auth_form", match rl.targetForm { AuthorityForm -> true, _ -> false });
+            assertEq("rl_auth_val", match rl.authority { Some(a) -> a, None -> "" }, "example.com:443")
+        },
+        Err(e) -> panic("CONNECT authority failed: " + e.message),
+    };
+    assertTrue("rl_get_authority_400", match parseRequestLine("GET example.com:443 HTTP/1.1") { Err(e) -> e.status == 400, Ok(_) -> false });
+
+    // Host header validation (RFC 9110 §7.2 / RFC 9112 §3.2)
+    assertTrue("host_valid_ipv6", isValidHostValue("[::1]:8080"));
+    assertTrue("host_bad_space", !isValidHostValue("bad host"));
+    assertTrue("host_bad_userinfo", !isValidHostValue("user@example.com"));
+    assertTrue("host_bad_port", !isValidHostValue("example.com:99999"));
+    assertTrue("host_11_missing", match validateRequestHost(1, OriginForm, None, Nil) { Err(e) -> e.status == 400, Ok(_) -> false });
+    assertTrue("host_10_missing_ok", match validateRequestHost(0, OriginForm, None, Nil) { Ok(_) -> true, Err(_) -> false });
+    let dupHosts = [
+        RawHeader { name: "host", value: "a.example" },
+        RawHeader { name: "host", value: "b.example" },
+    ];
+    assertTrue("host_11_dup", match validateRequestHost(1, OriginForm, None, dupHosts) { Err(e) -> e.status == 400, Ok(_) -> false });
+    assertTrue("host_10_dup", match validateRequestHost(0, OriginForm, None, dupHosts) { Err(e) -> e.status == 400, Ok(_) -> false });
+
     match parseRequestLine("GET / HTTP/2.0") {
         Err(e) -> assertEqInt("rl_505", e.status, 505),
         Ok(_) -> panic("expected 505 for HTTP/2.0"),
@@ -129,6 +172,11 @@ def testProtoKernels(): Void = {
     match parseContentLengthStrict("1024") {
         Ok(v) -> assertTrue("cl_1024", v == 1024i64),
         Err(e) -> panic("cl failed: " + e.message),
+    };
+    // Arbitrary leading zeros must not trigger premature char-length overflow
+    match parseContentLengthStrict("000000000000000000001") {
+        Ok(v) -> assertTrue("cl_lead_zero_1", v == 1i64),
+        Err(e) -> panic("cl leading zeros failed: " + e.message),
     };
     assertTrue("cl_neg_reject", match parseContentLengthStrict("-5") { Err(_) -> true, Ok(_) -> false });
     assertTrue("cl_plus_reject", match parseContentLengthStrict("+5") { Err(_) -> true, Ok(_) -> false });
@@ -171,10 +219,24 @@ def testProtoKernels(): Void = {
         Ok(_) -> panic("expected 413"),
     };
 
-    match parseChunkSizeLine("1a;ext=val", 1024i64) {
+    // HTTP/1.0 Transfer-Encoding: chunked MUST be rejected with 400
+    let teOnlyHdrs = [RawHeader { name: "transfer-encoding", value: "chunked" }];
+    assertTrue(
+        "http10_te_400",
+        match resolveBodyFramingForVersion(0, teOnlyHdrs, 1024i64) { Err(e) -> e.status == 400, Ok(_) -> false },
+    );
+
+    match parseChunkSizeLine("1a;ext=val;q=\"a\\\"b\"", 1024i64) {
         Ok(sz) -> assertTrue("chunk_1a", sz == 26i64),
         Err(e) -> panic("chunk_1a failed: " + e.message),
     };
+    match parseChunkSizeLine("0000000000000000000a", 1024i64) {
+        Ok(sz) -> assertTrue("chunk_lead_zero_a", sz == 10i64),
+        Err(e) -> panic("chunk leading zeros failed: " + e.message),
+    };
+    assertTrue("chunk_ext_bad_empty_name", !isValidChunkExt(";=bad"));
+    assertTrue("chunk_ext_bad_unclosed", !isValidChunkExt(";k=\"unclosed"));
+    assertTrue("chunk_ext_reject", match parseChunkSizeLine("5;=bad", 1024i64) { Err(e) -> e.status == 400, Ok(_) -> false });
     match parseChunkSizeLine("ff", 100i64) {
         Err(e) -> assertEqInt("chunk_413", e.status, 413),
         Ok(_) -> panic("expected 413 for oversized chunk"),
@@ -187,6 +249,10 @@ def testProtoKernels(): Void = {
             assertTrue("head_cl5", match framing { FramingContentLength(n) -> n == 5i64, _ -> false })
         },
         Err(e) -> panic("parseRequestHead failed: " + e.message),
+    };
+    match parseRequestHead("GET / HTTP/1.1\r\nX-No-Host: 1", 16, 1024i64) {
+        Err(e) -> assertEqInt("head_no_host_400", e.status, 400),
+        Ok(_) -> panic("expected 400 for HTTP/1.1 missing Host"),
     };
     match parseRequestHead("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3", 2, 1024i64) {
         Err(e) -> assertEqInt("head_431", e.status, 431),

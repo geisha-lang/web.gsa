@@ -1,10 +1,24 @@
 /// Zero-C Cloudflare Workers runtime adapter (`web.worker`) built on `cloudflare.gsa`.
 ///
 /// Compiles cleanly to `--target wasm-gc` and `--target js` alongside `web.core` and `web.layer`.
+///
+/// Wire protocol (paired with `js/worker.mjs`'s `createWebFetchHandler`):
+/// - Binary-safe ingress (`handleFetchBinary` accepts Base64-encoded request body bytes)
+/// - Binary-safe egress (`BodyBytes` encoded as Base64 with `bodyEncoding: "base64"`)
+/// - Ordered header tuples `[["name", "value"], ...]` preserving duplicate headers (`Set-Cookie`)
+/// - Null-body representation (`bodyEncoding: "null"`, `body: null`) for `204`/`205`/`304`/`HEAD`
+/// - Pull-based `ReadableStream` bridge (`bodyEncoding: "stream"`, `streamId` + `workerStreamPull` / `workerStreamCancel`)
+/// - Explicit `WorkerError` / error wire payload for unsupported `BodyFile` and `BodyUpgrade`
 
 use std.buf.{bufNew, bufPushStr, bufToString}
-use std.codec.{Value, VStr, VObj}
-use json.{parse as jsonParse}
+use std.codec.{Value, VNull, VBool, VInt, VStr, VArr, VObj}
+use std.list.{listRev}
+use std.str.{intToStr}
+use crypto.{
+    Bytes as CryptoBytes, MkBytes as CryptoMkBytes,
+    base64EncodeBytes, base64DecodeBytes,
+}
+use json.{parse as jsonParse, stringify as jsonStringify}
 use cloudflare.worker.{
     Method as CfMethod,
     Get as CfGet,
@@ -17,15 +31,119 @@ use cloudflare.worker.{
     Other as CfOther,
     Request as CfRequest,
     Response as CfResponse,
-    dispatchFetch,
 }
 use web.core.{
     Method, Get, Post, Put, Delete, Patch, Head, Options, Other,
     Headers, Request, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
     Service, call,
-    headersEmpty, headersAppend, headersToList,
-    requestNew, immBytesToString,
+    methodFromString, isBodylessStatus, finalizeResponseForMethod,
+    headersEmpty, headersAppend, headersSet, headersToList,
+    requestNew, requestWithBytes,
+}
+
+/// Explicit adapter error returned when a response or request cannot be represented
+/// on the Cloudflare Workers wire bridge.
+pub data WorkerError : Eq {
+    WorkerUnsupportedBody(String),
+    WorkerInvalidBase64(String),
+}
+
+/// Format a `WorkerError` into a human-readable diagnostic string.
+pub def workerErrorMessage(err: WorkerError): String = match err {
+    WorkerUnsupportedBody(m) -> m,
+    WorkerInvalidBase64(m) -> m,
+}
+
+// ============================================================================
+// 1. Pull-Based Stream Handle Registry (Zero-Lock, Native / JS / Wasm-GC Safe)
+// ============================================================================
+
+def gWorkerStreamNextId: Cell Int = cell 1
+def gWorkerStreams: Cell (List (Int, () -> Option String)) = cell Nil
+
+def registerWorkerStream(nextChunk: () -> Option String): Int = {
+    let id = @gWorkerStreamNextId;
+    gWorkerStreamNextId <- id + 1;
+    gWorkerStreams <- Cons((id, nextChunk), @gWorkerStreams);
+    id
+}
+
+def lookupWorkerStream(id: Int): Option (() -> Option String) = {
+    let cur = cell @ gWorkerStreams;
+    let found: Cell (Option (() -> Option String)) = cell None;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && match @found { None -> true, Some(_) -> false }) {
+        match @cur {
+            Nil -> (),
+            Cons((sid, fn), rest) -> {
+                if (sid == id) {
+                    found <- Some(fn)
+                } else ();
+                cur <- rest
+            },
+        }
+    };
+    @found
+}
+
+/// Cancel and release a registered Worker stream handle (invoked from JS `ReadableStream.cancel`).
+pub def workerStreamCancel(streamId: Int): Void = {
+    let cur = cell @ gWorkerStreams;
+    let kept: Cell (List (Int, () -> Option String)) = cell Nil;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((sid, fn), rest) -> {
+                cur <- rest;
+                if (sid != streamId) {
+                    kept <- Cons((sid, fn), @kept)
+                } else ()
+            },
+        }
+    };
+    gWorkerStreams <- listRev(@kept)
+}
+
+/// Pull the next chunk from a registered Worker `BodyStream` handle (invoked from JS `ReadableStream.pull`).
+///
+/// Returns JSON `{"done":false,"chunk":"..."}` while chunks remain, or `{"done":true}` once finished
+/// (automatically releasing the handle).
+pub def workerStreamPull(streamId: Int): String = match lookupWorkerStream(streamId) {
+    None -> jsonStringify(VObj([("done", VBool(true))])),
+    Some(nextChunk) -> match nextChunk() {
+        Some(chunk) -> jsonStringify(VObj([("done", VBool(false)), ("chunk", VStr(chunk))])),
+        None -> {
+            workerStreamCancel(streamId);
+            jsonStringify(VObj([("done", VBool(true))]))
+        },
+    },
+}
+
+// ============================================================================
+// 2. Binary Helpers & `cloudflare.worker` Conversions
+// ============================================================================
+
+def immBytesToCryptoBytes(bs: ImmArray Int): CryptoBytes = {
+    let n = immArrayLen(bs);
+    let arr = arrayNew(n, 0);
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, immArrayGet(bs, @i) & 255);
+        i <- @i + 1
+    };
+    CryptoMkBytes(arr, n)
+}
+
+def cryptoBytesToImmBytes(cb: CryptoBytes): ImmArray Int = match cb {
+    CryptoMkBytes(arr, n) -> {
+        let out = arrayNew(n, 0);
+        let i = cell 0;
+        while (@i < n) {
+            arraySet(out, @i, arrayGet(arr, @i) & 255);
+            i <- @i + 1
+        };
+        arrayFreeze(out)
+    },
 }
 
 /// Convert a `cloudflare.worker.Method` into a `web.core.Method`.
@@ -40,8 +158,28 @@ pub def fromWorkerMethod(m: CfMethod): Method = match m {
     CfOther(s) -> Other(s),
 }
 
-def parseWorkerHeadersJson(headersJson: String): Headers =
+/// Parse headers serialized either as ordered pairs `[["k","v"], ...]` (lossless multi-value)
+/// or as a legacy JSON object `{"k":"v"}`.
+pub def parseWorkerHeadersJson(headersJson: String): Headers =
     match jsonParse(headersJson) {
+        Ok(VArr(items)) -> {
+            let cur = cell items;
+            let hdrs = cell headersEmpty();
+            while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons(entry, rest) -> {
+                        cur <- rest;
+                        match entry {
+                            VArr(Cons(VStr(k), Cons(VStr(v), _))) ->
+                                hdrs <- headersAppend(@hdrs, k, v),
+                            _ -> (),
+                        }
+                    },
+                }
+            };
+            @hdrs
+        },
         Ok(VObj(fs)) -> {
             let cur = cell fs;
             let hdrs = cell headersEmpty();
@@ -62,52 +200,194 @@ def parseWorkerHeadersJson(headersJson: String): Headers =
         _ -> headersEmpty(),
     }
 
+def stripLeadingQueryQuestion(rawQuery: String): String =
+    if (strLen(rawQuery) > 0 && strByteAt(rawQuery, 0) == 63) {
+        strSlice(rawQuery, 1, strLen(rawQuery))
+    } else {
+        rawQuery
+    }
+
 /// Convert a `cloudflare.worker.Request` into a `web.core.Request`.
 pub def fromWorkerRequest(cfReq: CfRequest): Request = {
     let hdrs = parseWorkerHeadersJson(cfReq.reqHeadersJson);
-    let q = if (strLen(cfReq.reqQuery) > 0 && strByteAt(cfReq.reqQuery, 0) == 63) {
-        strSlice(cfReq.reqQuery, 1, strLen(cfReq.reqQuery))
-    } else {
-        cfReq.reqQuery
-    };
+    let q = stripLeadingQueryQuestion(cfReq.reqQuery);
     requestNew(fromWorkerMethod(cfReq.reqMethod), cfReq.reqPath, q, hdrs, cfReq.reqBody)
 }
 
-/// Convert a `web.core.Response` into a `cloudflare.worker.Response`.
-pub def toWorkerResponse(resp: Response): CfResponse = {
-    let bodyStr = match resp.body {
-        BodyEmpty -> "",
-        BodyText(s) -> s,
-        BodyBytes(bs) -> immBytesToString(bs),
-        BodyFile { path: _, offset: _, length: _ } -> "",
-        BodyStream { nextChunk } -> {
-            let out = bufNew();
-            let done = cell false;
-            while (!@done) {
-                match nextChunk() {
-                    Some(chunk) -> bufPushStr(out, chunk),
-                    None -> done <- true,
-                }
-            };
-            bufToString(out)
-        },
-        BodyUpgrade { acceptKey: _, protocol: _, onUpgrade: _ } -> "",
-    };
-    CfResponse {
+/// Convert a `web.core.Response` into a `cloudflare.worker.Response` for pure text / empty responses.
+///
+/// Explicitly returns `Err(WorkerUnsupportedBody(...))` for binary `BodyBytes`, `BodyFile`,
+/// `BodyUpgrade`, or `BodyStream` so callers never silently corrupt binary bytes or drop unsupported
+/// bodies. Use `encodeWorkerWireResponse` / `handleFetchBinary` for full binary + streaming support.
+pub def toWorkerResponse(resp: Response): Result CfResponse WorkerError = match resp.body {
+    BodyEmpty -> Ok(CfResponse {
         resStatus: resp.status,
         resHeaders: headersToList(resp.headers),
-        resBody: bodyStr,
-    }
+        resBody: "",
+    }),
+    BodyText(s) -> Ok(CfResponse {
+        resStatus: resp.status,
+        resHeaders: headersToList(resp.headers),
+        resBody: s,
+    }),
+    BodyBytes(_) -> Err(WorkerUnsupportedBody(
+        "BodyBytes requires binary-safe wire encoding (use handleFetchBinary / encodeWorkerWireResponse)",
+    )),
+    BodyFile { path: _, offset: _, length: _ } -> Err(WorkerUnsupportedBody(
+        "BodyFile is not supported in Cloudflare Workers runtime",
+    )),
+    BodyStream { nextChunk: _ } -> Err(WorkerUnsupportedBody(
+        "BodyStream requires pull-based ReadableStream wire encoding (use handleFetchBinary / encodeWorkerWireResponse)",
+    )),
+    BodyUpgrade { acceptKey: _, protocol: _, onUpgrade: _ } -> Err(WorkerUnsupportedBody(
+        "BodyUpgrade is not supported via standard Cloudflare Worker Response",
+    )),
 }
 
 /// Dispatch a `cloudflare.worker.Request` through any `Service svc Request Response` (e.g. `Router s`).
-pub def (Service svc Request Response) => handleWorkerRequest(svc: svc, cfReq: CfRequest): CfResponse =
-    toWorkerResponse(call(svc, fromWorkerRequest(cfReq)))
+pub def (Service svc Request Response) => handleWorkerRequest(
+    svc: svc,
+    cfReq: CfRequest,
+): Result CfResponse WorkerError = {
+    let req = fromWorkerRequest(cfReq);
+    let resp = finalizeResponseForMethod(req.parts.method, call(svc, req));
+    toWorkerResponse(resp)
+}
 
-/// Cloudflare Workers `fetch` entry-point bridge compatible with `cloudflare.gsa`'s `js/worker.mjs`.
+// ============================================================================
+// 3. Lossless Binary + Multi-Value Header + Streaming Wire Bridge
+// ============================================================================
+
+def headersToJsonPairs(hdrs: Headers): Value = {
+    let cur = cell headersToList(hdrs);
+    let out: Cell (List Value) = cell Nil;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                out <- Cons(VArr([VStr(k), VStr(v)]), @out)
+            },
+        }
+    };
+    VArr(listRev(@out))
+}
+
+def encodeWorkerErrorJson(code: String, message: String): String =
+    jsonStringify(VObj([
+        ("error", VStr(code)),
+        ("message", VStr(message)),
+    ]))
+
+/// Encode a `web.core.Response` into the lossless Worker wire JSON consumed by `js/worker.mjs`:
+/// - `headers`: ordered `[["name", "value"], ...]` array preserving duplicate headers (`Set-Cookie`)
+/// - `bodyEncoding`: `"null"` | `"utf8"` | `"base64"` | `"stream"`
+/// - `BodyEmpty` on `204`/`205`/`304`/`1xx`/`HEAD` emits `bodyEncoding: "null"`, `body: null`
+/// - `BodyBytes` emits Base64 with exact `content-length` matching the byte count
+/// - `BodyStream` registers a pull handle (`streamId`) for JS `ReadableStream` without eager draining
+/// - `BodyFile` and `BodyUpgrade` return explicit `Err(WorkerUnsupportedBody(...))`
+pub def encodeWorkerWireResponse(method: Method, rawResp: Response): Result String WorkerError = {
+    let resp = finalizeResponseForMethod(method, rawResp);
+    match resp.body {
+        BodyEmpty -> {
+            let useNull = isBodylessStatus(resp.status) || method == Head;
+            let payload = if (useNull) {
+                VObj([
+                    ("status", VInt(intToI64(resp.status))),
+                    ("headers", headersToJsonPairs(resp.headers)),
+                    ("bodyEncoding", VStr("null")),
+                    ("body", VNull),
+                ])
+            } else {
+                VObj([
+                    ("status", VInt(intToI64(resp.status))),
+                    ("headers", headersToJsonPairs(resp.headers)),
+                    ("bodyEncoding", VStr("utf8")),
+                    ("body", VStr("")),
+                ])
+            };
+            Ok(jsonStringify(payload))
+        },
+        BodyText(s) -> {
+            let hdrs = headersSet(resp.headers, "content-length", intToStr(strLen(s)));
+            let payload = VObj([
+                ("status", VInt(intToI64(resp.status))),
+                ("headers", headersToJsonPairs(hdrs)),
+                ("bodyEncoding", VStr("utf8")),
+                ("body", VStr(s)),
+            ]);
+            Ok(jsonStringify(payload))
+        },
+        BodyBytes(bs) -> {
+            let byteLen = immArrayLen(bs);
+            let hdrs = headersSet(resp.headers, "content-length", intToStr(byteLen));
+            let b64 = base64EncodeBytes(immBytesToCryptoBytes(bs));
+            let payload = VObj([
+                ("status", VInt(intToI64(resp.status))),
+                ("headers", headersToJsonPairs(hdrs)),
+                ("bodyEncoding", VStr("base64")),
+                ("body", VStr(b64)),
+            ]);
+            Ok(jsonStringify(payload))
+        },
+        BodyStream { nextChunk } -> {
+            let sid = registerWorkerStream(nextChunk);
+            let payload = VObj([
+                ("status", VInt(intToI64(resp.status))),
+                ("headers", headersToJsonPairs(resp.headers)),
+                ("bodyEncoding", VStr("stream")),
+                ("streamId", VInt(intToI64(sid))),
+            ]);
+            Ok(jsonStringify(payload))
+        },
+        BodyFile { path: _, offset: _, length: _ } -> Err(WorkerUnsupportedBody(
+            "BodyFile is not supported in Cloudflare Workers runtime",
+        )),
+        BodyUpgrade { acceptKey: _, protocol: _, onUpgrade: _ } -> Err(WorkerUnsupportedBody(
+            "BodyUpgrade is not supported via standard Cloudflare Worker Response",
+        )),
+    }
+}
+
+/// Binary-safe Cloudflare Workers `fetch` entry-point bridge (recommended with `js/worker.mjs`).
 ///
-/// Accepts the raw wire parameters `(method, path, query, headersJson, body)`, dispatches through
-/// `svc` via `Service.call`, and returns the wire-encoded JSON response string.
+/// Accepts Base64-encoded request body bytes (`bodyBase64`), ordered header JSON (`[["k","v"],...]`),
+/// dispatches through `svc` via `Service.call`, and returns the lossless wire JSON string.
+/// Unsupported bodies (`BodyFile` / `BodyUpgrade`) return an explicit `{"error":"unsupported_body",...}` payload.
+pub def (Service svc Request Response) => handleFetchBinary(
+    svc: svc,
+    method: String,
+    path: String,
+    query: String,
+    headersJson: String,
+    bodyBase64: String,
+): String = {
+    let m = methodFromString(method);
+    let hdrs = parseWorkerHeadersJson(headersJson);
+    let q = stripLeadingQueryQuestion(query);
+    if (strLen(bodyBase64) == 0) {
+        let req = requestNew(m, path, q, hdrs, "");
+        match encodeWorkerWireResponse(m, call(svc, req)) {
+            Ok(wire) -> wire,
+            Err(e) -> encodeWorkerErrorJson("unsupported_body", workerErrorMessage(e)),
+        }
+    } else {
+        match base64DecodeBytes(bodyBase64) {
+            Err(msg) -> encodeWorkerErrorJson("invalid_request_body", "invalid Base64 request body: " + msg),
+            Ok(cb) -> {
+                let rawBytes = cryptoBytesToImmBytes(cb);
+                let req = requestWithBytes(m, path, q, hdrs, rawBytes);
+                match encodeWorkerWireResponse(m, call(svc, req)) {
+                    Ok(wire) -> wire,
+                    Err(e) -> encodeWorkerErrorJson("unsupported_body", workerErrorMessage(e)),
+                }
+            },
+        }
+    }
+}
+
+/// UTF-8 text ingress Cloudflare Workers `fetch` entry-point bridge returning the same lossless
+/// wire JSON format (`headers` pairs, Base64 binary responses, null 204/205/304 bodies, pull streams).
 pub def (Service svc Request Response) => handleFetch(
     svc: svc,
     method: String,
@@ -115,5 +395,13 @@ pub def (Service svc Request Response) => handleFetch(
     query: String,
     headersJson: String,
     body: String,
-): String =
-    dispatchFetch(method, path, query, headersJson, body, cfReq -> handleWorkerRequest(svc, cfReq))
+): String = {
+    let m = methodFromString(method);
+    let hdrs = parseWorkerHeadersJson(headersJson);
+    let q = stripLeadingQueryQuestion(query);
+    let req = requestNew(m, path, q, hdrs, body);
+    match encodeWorkerWireResponse(m, call(svc, req)) {
+        Ok(wire) -> wire,
+        Err(e) -> encodeWorkerErrorJson("unsupported_body", workerErrorMessage(e)),
+    }
+}

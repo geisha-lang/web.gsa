@@ -86,11 +86,12 @@ jobs:
       - name: Add Geisha to PATH
         run: echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
 
-      - name: Format, check, verify, docs, tests & cross-target Worker builds
+      - name: Format, check, verify, docs, tests & cross-target Worker Fetch E2E
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           geisha fmt --check
+          geisha fmt --check examples/worker/src/main.gsa
           geisha check
           geisha verify
           for m in web.path web.proto web.core web.layer web.request_id web.test web.worker web.server; do
@@ -101,21 +102,7 @@ jobs:
           (
             cd examples/worker
             geisha build --target js
-            node --input-type=module -e '
-              import * as m from "./build/web_worker_example.mjs";
-              const r1 = JSON.parse(m.fetchEntry("GET", "/hello/ci", "", "{}", ""));
-              if (r1.status !== 200 || !r1.body.includes("hello, ci")) throw new Error("JS GET failed: " + JSON.stringify(r1));
-              const r2 = JSON.parse(m.fetchEntry("POST", "/greet", "", "{\"content-type\":\"application/json\"}", "{\"name\":\"ada\"}"));
-              if (r2.status !== 200 || !r2.body.includes("welcome, ada")) throw new Error("JS POST failed: " + JSON.stringify(r2));
-              console.log("PASS [ci worker js]:", r1.body);
-            '
+            node test_fetch.mjs js
             geisha build --target wasm-gc
-            node --input-type=module -e '
-              import * as m from "./build/web_worker_example.mjs";
-              const r1 = JSON.parse(m.fetchEntry("GET", "/hello/wasm", "", "{}", ""));
-              if (r1.status !== 200 || !r1.body.includes("hello, wasm")) throw new Error("WasmGC GET failed: " + JSON.stringify(r1));
-              const r2 = JSON.parse(m.fetchEntry("POST", "/greet", "", "{\"content-type\":\"application/json\"}", "{\"name\":\"grace\"}"));
-              if (r2.status !== 200 || !r2.body.includes("welcome, grace")) throw new Error("WasmGC POST failed: " + JSON.stringify(r2));
-              console.log("PASS [ci worker wasm-gc]:", r1.body);
-            '
+            node test_fetch.mjs wasm-gc
           )

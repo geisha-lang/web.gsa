@@ -231,6 +231,7 @@ pub data RequestParts {
         headers: Headers,
         pathParams: List (String, String),
         extensions: List (String, String),
+        httpVersionMinor: Int,
     }
 }
 
@@ -243,7 +244,7 @@ pub data Request {
     }
 }
 
-/// Construct a `Request` with UTF-8 string body.
+/// Construct a `Request` with UTF-8 string body (HTTP/1.1 by default).
 pub def requestNew(method: Method, path: String, rawQuery: String, headers: Headers, body: String): Request =
     Request {
         parts: RequestParts {
@@ -253,6 +254,7 @@ pub def requestNew(method: Method, path: String, rawQuery: String, headers: Head
             headers: headers,
             pathParams: Nil,
             extensions: Nil,
+            httpVersionMinor: 1,
         },
         body: body,
         bodyBytes: None,
@@ -274,9 +276,34 @@ pub def requestWithBytes(
             headers: headers,
             pathParams: Nil,
             extensions: Nil,
+            httpVersionMinor: 1,
         },
         body: "",
         bodyBytes: Some(rawBytes),
+    }
+
+/// Construct a `Request` with explicit HTTP/1.x minor version and optional binary body bytes.
+pub def requestWithVersion(
+    method: Method,
+    path: String,
+    rawQuery: String,
+    headers: Headers,
+    body: String,
+    bodyBytes: Option (ImmArray Int),
+    httpVersionMinor: Int,
+): Request =
+    Request {
+        parts: RequestParts {
+            method: method,
+            path: path,
+            rawQuery: rawQuery,
+            headers: headers,
+            pathParams: Nil,
+            extensions: Nil,
+            httpVersionMinor: httpVersionMinor,
+        },
+        body: body,
+        bodyBytes: bodyBytes,
     }
 
 /// Look up a named extension value attached by middleware (e.g. `"request_id"`, `"auth_subject"`).
@@ -310,6 +337,7 @@ pub def requestSetExtension(req: Request, key: String, val: String): Request = {
             headers: p.headers,
             pathParams: p.pathParams,
             extensions: Cons((key, val), p.extensions),
+            httpVersionMinor: p.httpVersionMinor,
         },
         body: req.body,
         bodyBytes: req.bodyBytes,
@@ -327,6 +355,7 @@ pub def requestSetHeader(req: Request, name: String, val: String): Request = {
             headers: headersSet(p.headers, name, val),
             pathParams: p.pathParams,
             extensions: p.extensions,
+            httpVersionMinor: p.httpVersionMinor,
         },
         body: req.body,
         bodyBytes: req.bodyBytes,
@@ -344,6 +373,7 @@ pub def requestWithPathParams(req: Request, params: List (String, String)): Requ
             headers: p.headers,
             pathParams: params,
             extensions: p.extensions,
+            httpVersionMinor: p.httpVersionMinor,
         },
         body: req.body,
         bodyBytes: req.bodyBytes,
@@ -458,12 +488,57 @@ pub def sseResponse(onStream: ((String) -> Result Void String) -> Void): Respons
     })
 }
 
-/// Format a Server-Sent Events data-only frame (`data: <payload>\n\n`).
-pub def sseData(payload: String): String = "data: " + payload + "\n\n"
+/// Format a Server-Sent Events data-only frame per the WHATWG EventSource spec.
+///
+/// Splits multiline payloads on CRLF, LF, or CR and prefixes every line with `data: `.
+pub def sseData(payload: String): String = {
+    let n = strLen(payload);
+    if (n == 0) {
+        "data: \n\n"
+    } else {
+        let out = bufNew();
+        let lineStart = cell 0;
+        let i = cell 0;
+        while (@i < n) {
+            let b = strByteAt(payload, @i);
+            if (b == 13 || b == 10) {
+                bufPushStr(out, "data: ");
+                bufPushStr(out, strSlice(payload, @lineStart, @i));
+                bufPushByte(out, 10);
+                if (b == 13 && @i + 1 < n && strByteAt(payload, @i + 1) == 10) {
+                    i <- @i + 2
+                } else {
+                    i <- @i + 1
+                };
+                lineStart <- @i
+            } else {
+                i <- @i + 1
+            }
+        };
+        bufPushStr(out, "data: ");
+        bufPushStr(out, strSlice(payload, @lineStart, n));
+        bufPushStr(out, "\n\n");
+        bufToString(out)
+    }
+}
 
-/// Format a named Server-Sent Events frame (`event: <name>\ndata: <payload>\n\n`).
+def sanitizeSseSingleLine(s: String): String = {
+    let n = strLen(s);
+    let out = bufNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if (b != 13 && b != 10 && b != 0) {
+            bufPushByte(out, b)
+        } else ();
+        i <- @i + 1
+    };
+    bufToString(out)
+}
+
+/// Format a named Server-Sent Events frame (`event: <single-line-name>\n` + multiline `data:` lines).
 pub def sseEvent(eventName: String, payload: String): String =
-    "event: " + eventName + "\ndata: " + payload + "\n\n"
+    "event: " + sanitizeSseSingleLine(eventName) + "\n" + sseData(payload)
 
 /// Set header `(name, val)` on `resp`, replacing any prior values.
 pub def responseSetHeader(resp: Response, name: String, val: String): Response =
@@ -491,11 +566,13 @@ pub def responseWithStatus(resp: Response, status: Int): Response =
 
 /// Canonical HTTP/1.1 reason phrase for standard status codes.
 pub def reasonPhrase(status: Int): String =
-    if (status == 101) "Switching Protocols"
+    if (status == 100) "Continue"
+    else if (status == 101) "Switching Protocols"
     else if (status == 200) "OK"
     else if (status == 201) "Created"
     else if (status == 202) "Accepted"
     else if (status == 204) "No Content"
+    else if (status == 205) "Reset Content"
     else if (status == 206) "Partial Content"
     else if (status == 301) "Moved Permanently"
     else if (status == 302) "Found"
@@ -511,12 +588,15 @@ pub def reasonPhrase(status: Int): String =
     else if (status == 413) "Payload Too Large"
     else if (status == 414) "URI Too Long"
     else if (status == 416) "Range Not Satisfiable"
+    else if (status == 417) "Expectation Failed"
     else if (status == 422) "Unprocessable Entity"
     else if (status == 426) "Upgrade Required"
     else if (status == 431) "Request Header Fields Too Large"
     else if (status == 500) "Internal Server Error"
     else if (status == 501) "Not Implemented"
+    else if (status == 502) "Bad Gateway"
     else if (status == 503) "Service Unavailable"
+    else if (status == 504) "Gateway Timeout"
     else if (status == 505) "HTTP Version Not Supported"
     else "OK"
 
@@ -706,6 +786,9 @@ pub instance (KnownLabel l, FromJson a) => FromJson (Field l a) {
     })
 }
 
+def isVariantMissErr(e: DecodeErr): Bool =
+    e.path == "$" && strStartsWith(e.message, "unknown variant")
+
 pub instance (KnownLabel l, FromJson a) => FromJson (Ctor l a) {
     def fromJson(v) = withCtor((tag, wrap) -> match v {
         VObj(fs) -> match lookupJsonField(fs, tag) {
@@ -713,7 +796,7 @@ pub instance (KnownLabel l, FromJson a) => FromJson (Ctor l a) {
                 Ok(x) -> Ok(wrap(x)),
                 Err(e) -> Err(prependJsonPath(tag, e)),
             },
-            None -> Err(makeErr("$." + tag, "missing variant " + tag)),
+            None -> Err(makeErr("$", "unknown variant (expected " + tag + ")")),
         },
         VStr(s) ->
             if (s == tag) {
@@ -722,7 +805,7 @@ pub instance (KnownLabel l, FromJson a) => FromJson (Ctor l a) {
                     Err(e) -> Err(prependJsonPath(tag, e)),
                 }
             } else {
-                Err(makeErr("$", "expected variant " + tag))
+                Err(makeErr("$", "unknown variant (expected " + tag + ")"))
             },
         _ -> Err(makeErr("$", "expected tagged JSON object for variant " + tag)),
     })
@@ -739,10 +822,17 @@ pub instance (FromJson a, FromJson b) => FromJson (Prod a b) {
 pub instance (FromJson a, FromJson b) => FromJson (Sum a b) {
     def fromJson(v) = match fromJson(v) {
         Ok(a) -> Ok(InL(a)),
-        Err(_) -> match fromJson(v) {
-            Ok(b) -> Ok(InR(b)),
-            Err(e) -> Err(e),
-        },
+        Err(e1) ->
+            if (!isVariantMissErr(e1)) {
+                Err(e1)
+            } else {
+                match fromJson(v) {
+                    Ok(b) -> Ok(InR(b)),
+                    Err(e2) ->
+                        if (isVariantMissErr(e2)) Err(makeErr("$", "unknown variant"))
+                        else Err(e2),
+                }
+            },
     }
 }
 
@@ -986,25 +1076,34 @@ pub instance FromParam String {
 }
 
 pub instance FromParam Int {
-    def fromParam(raw) = match parseInt(raw) {
-        Ok(n) -> Ok(n),
-        Err(_) -> Err(BadRequest("invalid integer path parameter: " + raw)),
+    def fromParam(raw) = match percentDecode(raw) {
+        Err(e) -> Err(BadRequest("invalid path parameter: " + e)),
+        Ok(decoded) -> match parseInt(decoded) {
+            Ok(n) -> Ok(n),
+            Err(_) -> Err(BadRequest("invalid integer path parameter: " + decoded)),
+        },
     }
 }
 
 pub instance FromParam Int64 {
-    def fromParam(raw) = match parseInt64(raw) {
-        Ok(n) -> Ok(n),
-        Err(_) -> Err(BadRequest("invalid int64 path parameter: " + raw)),
+    def fromParam(raw) = match percentDecode(raw) {
+        Err(e) -> Err(BadRequest("invalid path parameter: " + e)),
+        Ok(decoded) -> match parseInt64(decoded) {
+            Ok(n) -> Ok(n),
+            Err(_) -> Err(BadRequest("invalid int64 path parameter: " + decoded)),
+        },
     }
 }
 
 pub instance FromParam Bool {
-    def fromParam(raw) = {
-        let ls = asciiLower(raw);
-        if (ls == "true" || ls == "1") Ok(true)
-        else if (ls == "false" || ls == "0") Ok(false)
-        else Err(BadRequest("invalid boolean path parameter: " + raw))
+    def fromParam(raw) = match percentDecode(raw) {
+        Err(e) -> Err(BadRequest("invalid path parameter: " + e)),
+        Ok(decoded) -> {
+            let ls = asciiLower(decoded);
+            if (ls == "true" || ls == "1") Ok(true)
+            else if (ls == "false" || ls == "0") Ok(false)
+            else Err(BadRequest("invalid boolean path parameter: " + decoded))
+        },
     }
 }
 
@@ -1223,9 +1322,32 @@ pub instance FromRequest s Request {
     def fromRequest(req: Request, _) = Ok(req)
 }
 
+/// Strictly decode `ImmArray Int` bytes into a UTF-8 `String`, rejecting embedded NUL (`0x00`)
+/// bytes so text/JSON extractors never silently truncate binary payloads.
+pub def decodeTextBytesStrict(bs: ImmArray Int): Result String ApiError = {
+    let n = immArrayLen(bs);
+    let out = bufNew();
+    let i = cell 0;
+    let hasNul = cell false;
+    while (@i < n && !@hasNul) {
+        let b = immArrayGet(bs, @i) & 255;
+        if (b == 0) {
+            hasNul <- true
+        } else {
+            bufPushByte(out, b);
+            i <- @i + 1
+        }
+    };
+    if (@hasNul) Err(BadRequest("NUL byte (0x00) not allowed in UTF-8 text/JSON body"))
+    else Ok(bufToString(out))
+}
+
 pub instance FromRequest s Text {
     def fromRequest(req: Request, _) = match req.bodyBytes {
-        Some(bs) -> Ok(Text(immBytesToString(bs))),
+        Some(bs) -> match decodeTextBytesStrict(bs) {
+            Ok(s) -> Ok(Text(s)),
+            Err(e) -> Err(e),
+        },
         None -> Ok(Text(req.body)),
     }
 }
@@ -1239,15 +1361,18 @@ pub instance FromRequest s Bytes {
 
 pub instance (FromJson a) => FromRequest s (Json a) {
     def fromRequest(req: Request, _) = {
-        let raw = match req.bodyBytes {
-            Some(bs) -> immBytesToString(bs),
-            None -> req.body,
+        let rawRes = match req.bodyBytes {
+            Some(bs) -> decodeTextBytesStrict(bs),
+            None -> Ok(req.body),
         };
-        match jsonParse(raw) {
-            Err(msg) -> Err(BadRequest("invalid JSON body: " + msg)),
-            Ok(val) -> match fromJson(val) {
-                Ok(parsed) -> Ok(Json(parsed)),
-                Err(de) -> Err(Unprocessable(formatErr(de))),
+        match rawRes {
+            Err(e) -> Err(e),
+            Ok(raw) -> match jsonParse(raw) {
+                Err(msg) -> Err(BadRequest("invalid JSON body: " + msg)),
+                Ok(val) -> match fromJson(val) {
+                    Ok(parsed) -> Ok(Json(parsed)),
+                    Err(de) -> Err(Unprocessable(formatErr(de))),
+                },
             },
         }
     }
@@ -1607,6 +1732,7 @@ data RadixNode s {
         wildcardName: Option String,
         wildcardHandlers: List (MethodEntry s),
         handlers: List (MethodEntry s),
+        fallbackHandler: Option ((Request, s) -> Response),
     }
 }
 
@@ -1617,6 +1743,7 @@ def emptyRadixNode(): RadixNode s = RadixNode {
     wildcardName: None,
     wildcardHandlers: Nil,
     handlers: Nil,
+    fallbackHandler: None,
 }
 
 def methodEntryExists(entries: List (MethodEntry s), m: Method): Bool = match entries {
@@ -1691,6 +1818,7 @@ def insertSegments(
                 wildcardName: node.wildcardName,
                 wildcardHandlers: node.wildcardHandlers,
                 handlers: listAppend(node.handlers, [MethodEntry { method: m, handler: h }]),
+                fallbackHandler: node.fallbackHandler,
             })
         },
     Cons(seg, rest) ->
@@ -1718,6 +1846,7 @@ def insertSegments(
                                     [MethodEntry { method: m, handler: h }],
                                 ),
                                 handlers: node.handlers,
+                                fallbackHandler: node.fallbackHandler,
                             })
                         },
                 }
@@ -1743,6 +1872,7 @@ def insertSegments(
                             wildcardName: node.wildcardName,
                             wildcardHandlers: node.wildcardHandlers,
                             handlers: node.handlers,
+                            fallbackHandler: node.fallbackHandler,
                         })
                     },
                 }
@@ -1756,6 +1886,89 @@ def insertSegments(
                 wildcardName: node.wildcardName,
                 wildcardHandlers: node.wildcardHandlers,
                 handlers: node.handlers,
+                fallbackHandler: node.fallbackHandler,
+            })
+        },
+}
+
+def insertStaticFallback(
+    children: List (String, RadixNode s),
+    seg: String,
+    restSegs: List String,
+    h: (Request, s) -> Response,
+    fullPath: String,
+): Result (List (String, RadixNode s)) String = match children {
+    Nil -> {
+        let child = insertFallbackSegments(emptyRadixNode(), restSegs, h, fullPath)?;
+        Ok([(seg, child)])
+    },
+    Cons((k, existing), tail) ->
+        if (k == seg) {
+            let updated = insertFallbackSegments(existing, restSegs, h, fullPath)?;
+            Ok(Cons((k, updated), tail))
+        } else {
+            let newTail = insertStaticFallback(tail, seg, restSegs, h, fullPath)?;
+            Ok(Cons((k, existing), newTail))
+        },
+}
+
+def insertFallbackSegments(
+    node: RadixNode s,
+    segs: List String,
+    h: (Request, s) -> Response,
+    fullPath: String,
+): Result (RadixNode s) String = match segs {
+    Nil -> match node.fallbackHandler {
+        Some(_) -> Err("duplicate fallback handler at " + fullPath),
+        None -> Ok(RadixNode {
+            staticChildren: node.staticChildren,
+            paramName: node.paramName,
+            paramChild: node.paramChild,
+            wildcardName: node.wildcardName,
+            wildcardHandlers: node.wildcardHandlers,
+            handlers: node.handlers,
+            fallbackHandler: Some(h),
+        }),
+    },
+    Cons(seg, rest) ->
+        if (strStartsWith(seg, "*")) {
+            Err("fallback cannot be scoped under wildcard prefix " + fullPath)
+        } else if (strStartsWith(seg, ":")) {
+            let pName = strSlice(seg, 1, strLen(seg));
+            if (strLen(pName) == 0) {
+                Err("param segment must have a name in " + fullPath)
+            } else {
+                match node.paramName {
+                    Some(prev) if (prev != pName) ->
+                        Err("conflicting param names ':" + prev + "' vs ':" + pName + "' in " + fullPath),
+                    _ -> {
+                        let baseChild = match node.paramChild {
+                            Some(c) -> c,
+                            None -> emptyRadixNode(),
+                        };
+                        let updatedChild = insertFallbackSegments(baseChild, rest, h, fullPath)?;
+                        Ok(RadixNode {
+                            staticChildren: node.staticChildren,
+                            paramName: Some(pName),
+                            paramChild: Some(updatedChild),
+                            wildcardName: node.wildcardName,
+                            wildcardHandlers: node.wildcardHandlers,
+                            handlers: node.handlers,
+                            fallbackHandler: node.fallbackHandler,
+                        })
+                    },
+                }
+            }
+        } else {
+            let newStatics = insertStaticFallback(node.staticChildren, seg, rest, h, fullPath)?;
+            Ok(RadixNode {
+                staticChildren: newStatics,
+                paramName: node.paramName,
+                paramChild: node.paramChild,
+                wildcardName: node.wildcardName,
+                wildcardHandlers: node.wildcardHandlers,
+                handlers: node.handlers,
+                fallbackHandler: node.fallbackHandler,
             })
         },
 }
@@ -1763,6 +1976,13 @@ def insertSegments(
 data MatchHit s {
     MatchHit {
         entries: List (MethodEntry s),
+        paramsRev: List (String, String),
+    }
+}
+
+data FallbackHit s {
+    FallbackHit {
+        handler: (Request, s) -> Response,
         paramsRev: List (String, String),
     }
 }
@@ -1818,6 +2038,40 @@ def matchRadixNode(
     },
 }
 
+def matchLongestFallback(
+    node: RadixNode s,
+    segs: List String,
+    paramsRev: List (String, String),
+    best: Option (FallbackHit s),
+): Option (FallbackHit s) = {
+    let nextBest = match node.fallbackHandler {
+        Some(h) -> Some(FallbackHit { handler: h, paramsRev: paramsRev }),
+        None -> best,
+    };
+    match segs {
+        Nil -> nextBest,
+        Cons(seg, rest) -> {
+            let staticTry = match lookupStaticChild(node.staticChildren, seg) {
+                Some(child) -> matchLongestFallback(child, rest, paramsRev, None),
+                None -> None,
+            };
+            match staticTry {
+                Some(hit) -> Some(hit),
+                None -> {
+                    let paramTry = match (node.paramName, node.paramChild) {
+                        (Some(pName), Some(pChild)) -> matchLongestFallback(pChild, rest, Cons((pName, seg), paramsRev), None),
+                        _ -> None,
+                    };
+                    match paramTry {
+                        Some(hit) -> Some(hit),
+                        None -> nextBest,
+                    }
+                },
+            }
+        },
+    }
+}
+
 def formatFullPath(segs: List String): String =
     match segs {
         Nil -> "/",
@@ -1831,6 +2085,7 @@ data FlatRoute s {
         handler: (Request, s) -> Response,
     },
     FlatFallback {
+        segs: List String,
         handler: (Request, s) -> Response,
     },
 }
@@ -1858,7 +2113,7 @@ def flattenRoutes(
                 next -> wrap(innerWrap(next)),
                 children,
             ),
-            RouteFallback { handler } -> [FlatFallback { handler: wrap(handler) }],
+            RouteFallback { handler } -> [FlatFallback { segs: prefixSegs, handler: wrap(handler) }],
         };
         listAppend(headFlat, flattenRoutes(prefixSegs, wrap, rest))
     },
@@ -1872,20 +2127,19 @@ pub opaque data Router s {
     Router {
         state: s,
         root: RadixNode s,
-        fallbackHandler: Option((Request, s) -> Response),
         globalWrap: Option(((Request, s) -> Response) -> ((Request, s) -> Response)),
     }
 }
 
 /// Compile a declarative list of `Route s` into a frozen, conflict-checked Radix Trie `Router s`.
 ///
-/// Rejects duplicate routes, conflicting `:param` / `*wildcard` names at the same level,
-/// and non-final wildcard segments.
+/// Rejects duplicate routes, duplicate fallbacks at the same prefix, conflicting `:param` /
+/// `*wildcard` names at the same level, and non-final wildcard segments.
+/// Fallbacks inside `scope`/`mount` are bound strictly to that prefix (selected by longest prefix).
 pub def buildRouter(state: s, routes: List (Route s)): Result (Router s) String = {
     let flat = flattenRoutes(Nil, h -> h, routes);
     let cur = cell flat;
     let root = cell emptyRadixNode();
-    let fb: Cell (Option ((Request, s) -> Response)) = cell None;
     let err: Cell (Option String) = cell None;
     while (match @cur { Nil -> false, Cons(_, _) -> true } && match @err { None -> true, Some(_) -> false }) {
         match @cur {
@@ -1900,7 +2154,13 @@ pub def buildRouter(state: s, routes: List (Route s)): Result (Router s) String 
                             Err(e) -> err <- Some(e),
                         }
                     },
-                    FlatFallback { handler } -> fb <- Some(handler),
+                    FlatFallback { segs, handler } -> {
+                        let fp = formatFullPath(segs);
+                        match insertFallbackSegments(@root, segs, handler, fp) {
+                            Ok(nextRoot) -> root <- nextRoot,
+                            Err(e) -> err <- Some(e),
+                        }
+                    },
                 }
             },
         }
@@ -1910,7 +2170,6 @@ pub def buildRouter(state: s, routes: List (Route s)): Result (Router s) String 
         None -> Ok(Router {
             state: state,
             root: @root,
-            fallbackHandler: @fb,
             globalWrap: None,
         }),
     }
@@ -1918,7 +2177,7 @@ pub def buildRouter(state: s, routes: List (Route s)): Result (Router s) String 
 
 /// Wrap an entire frozen `Router s` (including 404/405 responses) in an outer `Layer l s`.
 pub def (Layer l s) => routerLayer(layer: l, router: Router s): Router s = match router {
-    Router { state, root, fallbackHandler, globalWrap } -> {
+    Router { state, root, globalWrap } -> {
         let combined = match globalWrap {
             None -> next -> applyLayer(layer, next),
             Some(prev) -> next -> applyLayer(layer, prev(next)),
@@ -1926,40 +2185,63 @@ pub def (Layer l s) => routerLayer(layer: l, router: Router s): Router s = match
         Router {
             state: state,
             root: root,
-            fallbackHandler: fallbackHandler,
             globalWrap: Some(combined),
         }
     },
 }
 
-def stripHeadBody(resp: Response): Response = {
-    let hdrs = if (headersHas(resp.headers, "content-length")) {
-        resp.headers
+/// Return `true` iff `status` is an RFC 9110/9112 bodyless status (`1xx` other than `101`, `204`, `205`, `304`).
+pub def isBodylessStatus(status: Int): Bool =
+    status == 204 || status == 205 || status == 304 || (status >= 100 && status < 200 && status != 101)
+
+/// Strip response body for `HEAD` requests while preserving or computing the representation's
+/// `Content-Length` when known (omitting `Content-Length` for unknown-length streams per RFC 9110 §9.3.2).
+pub def stripHeadBody(resp: Response): Response = {
+    let hdrs = if (isBodylessStatus(resp.status)) {
+        headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding")
+    } else if (headersHas(resp.headers, "content-length")) {
+        headersRemove(resp.headers, "transfer-encoding")
     } else {
         match resp.body {
             BodyEmpty -> resp.headers,
-            BodyText(s) -> headersSet(resp.headers, "content-length", intToStr(strLen(s))),
-            BodyBytes(bs) -> headersSet(resp.headers, "content-length", intToStr(immArrayLen(bs))),
+            BodyText(s) -> headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", intToStr(strLen(s))),
+            BodyBytes(bs) -> headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", intToStr(immArrayLen(bs))),
             BodyFile { path: _, offset: _, length } ->
-                if (length >= intToI64(0)) headersSet(resp.headers, "content-length", i64ToStr(length))
+                if (length >= intToI64(0)) headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", i64ToStr(length))
                 else resp.headers,
-            BodyStream { nextChunk: _ } -> resp.headers,
+            BodyStream { nextChunk: _ } -> headersRemove(resp.headers, "transfer-encoding"),
             BodyUpgrade { acceptKey: _, protocol: _, onUpgrade: _ } -> resp.headers,
         }
     };
     Response { status: resp.status, headers: hdrs, body: BodyEmpty }
 }
 
+/// Outermost HTTP method & status response finalizer (RFC 9110 §9.3.2 / RFC 9112 §6.3).
+///
+/// - For `204`, `205`, `304`, and `1xx` (except `101`): forces `BodyEmpty` and removes
+///   `Content-Length` and `Transfer-Encoding`.
+/// - For `HEAD`: suppresses bodies across ALL responses (matched GET fallback, explicit HEAD,
+///   404, 405, middleware short-circuits, and custom `Service`s).
+pub def finalizeResponseForMethod(method: Method, resp: Response): Response =
+    if (isBodylessStatus(resp.status)) {
+        let h = headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding");
+        Response { status: resp.status, headers: h, body: BodyEmpty }
+    } else if (method == Head) {
+        stripHeadBody(resp)
+    } else {
+        resp
+    }
+
 def dispatchCore(
     root: RadixNode s,
-    fallbackHandler: Option ((Request, s) -> Response),
     req: Request,
     st: s,
 ): Response = {
     let segs = splitPathSegments(req.parts.path);
     match matchRadixNode(root, segs, Nil) {
-        None -> match fallbackHandler {
-            Some(fb) -> fb(req, st),
+        None -> match matchLongestFallback(root, segs, Nil, None) {
+            Some(FallbackHit { handler, paramsRev }) ->
+                handler(requestWithPathParams(req, listRev(paramsRev)), st),
             None -> intoResponse(NotFound("route not found: " + req.parts.path)),
         },
         Some(MatchHit { entries, paramsRev }) -> {
@@ -1969,7 +2251,7 @@ def dispatchCore(
                 None ->
                     if (req.parts.method == Head) {
                         match findMethodHandler(entries, Get) {
-                            Some(getH) -> stripHeadBody(getH(reqWithParams, st)),
+                            Some(getH) -> getH(reqWithParams, st),
                             None -> {
                                 let allow = collectAllowHeader(entries);
                                 responseSetHeader(
@@ -1992,14 +2274,16 @@ def dispatchCore(
     }
 }
 
-/// Dispatch a `Request` through a frozen `Router s`.
+/// Dispatch a `Request` through a frozen `Router s`, applying outermost `HEAD` and
+/// bodyless-status suppression after all routes, fallbacks, and global layers.
 pub def routerDispatch(router: Router s, req: Request): Response = match router {
-    Router { state, root, fallbackHandler, globalWrap } -> {
-        let base: (Request, s) -> Response = (r, st) -> dispatchCore(root, fallbackHandler, r, st);
-        match globalWrap {
+    Router { state, root, globalWrap } -> {
+        let base: (Request, s) -> Response = (r, st) -> dispatchCore(root, r, st);
+        let rawResp = match globalWrap {
             None -> base(req, state),
             Some(wrap) -> wrap(base)(req, state),
-        }
+        };
+        finalizeResponseForMethod(req.parts.method, rawResp)
     },
 }
 

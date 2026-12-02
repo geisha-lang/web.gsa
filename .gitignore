@@ -3,6 +3,5 @@ examples/*/build/
 geisha.local.toml
 *.o
 *.wasm
-*.mjs
 *.d.ts
 .DS_Store

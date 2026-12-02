@@ -6,9 +6,9 @@ entry = "src/main.gsa"
 web = { path = "../.." }
 
 [target.wasm-gc]
-exports = ["fetchEntry"]
+exports = ["fetchEntry", "fetchBinaryEntry", "workerStreamPull", "workerStreamCancel"]
 owns_main = true
 
 [target.js]
-exports = ["fetchEntry"]
+exports = ["fetchEntry", "fetchBinaryEntry", "workerStreamPull", "workerStreamCancel"]
 owns_main = true

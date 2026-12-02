@@ -260,6 +260,13 @@ pub verified def hasNoDoubleSlash(rel: String): Bool
     @ok
 }
 
+/// Pure predicate: true iff index `k` in `rel` is a standalone `.` path segment.
+pub verified def isSingleDotAt(rel: String, k: Int): Bool
+    requires 0 <= k && k < strLen(rel)
+= strByteAt(rel, k) == 46
+    && (k == 0 || strByteAt(rel, k - 1) == 47)
+    && (k == strLen(rel) - 1 || strByteAt(rel, k + 1) == 47)
+
 /// Pure predicate: true iff index `k` in `rel` begins a standalone `..` traversal segment.
 pub verified def isDotDotAt(rel: String, k: Int): Bool
     requires 0 <= k && k < strLen(rel) - 1
@@ -268,24 +275,20 @@ pub verified def isDotDotAt(rel: String, k: Int): Bool
     && (k == 0 || strByteAt(rel, k - 1) == 47)
     && (k == strLen(rel) - 2 || strByteAt(rel, k + 2) == 47)
 
-/// Verified lemma: `rel` contains no standalone `.` or `..` traversal segment.
-pub verified def hasNoTraversalSeg(rel: String): Bool
-    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k))
+/// Verified lemma: `rel` contains no standalone `.` path segment.
+pub verified def hasNoSingleDotSeg(rel: String): Bool
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> !isSingleDotAt(rel, k))
 = {
     let n = strLen(rel);
     let i = cell 0;
     let ok = cell true;
     while (@i < n)
         invariant 0 <= @i && @i <= n
-        invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i && k < n - 1) ==> !isDotDotAt(rel, k))
+        invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i) ==> !isSingleDotAt(rel, k))
         decreases n - @i
     {
         let idx = @i;
-        let isDot = strByteAt(rel, idx) == 46
-            && (idx == 0 || strByteAt(rel, idx - 1) == 47)
-            && (idx == n - 1 || strByteAt(rel, idx + 1) == 47);
-        let isDotDot = idx < n - 1 && isDotDotAt(rel, idx);
-        if (isDot || isDotDot) {
+        if (isSingleDotAt(rel, idx)) {
             ok <- false;
             i <- n
         } else {
@@ -295,9 +298,40 @@ pub verified def hasNoTraversalSeg(rel: String): Bool
     @ok
 }
 
+/// Verified lemma: `rel` contains no standalone `..` traversal segment.
+pub verified def hasNoDotDotSeg(rel: String): Bool
+    ensures res -> res ==> (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k))
+= {
+    let n = strLen(rel);
+    let i = cell 0;
+    let ok = cell true;
+    while (@i < n - 1)
+        invariant 0 <= @i && (@i == 0 || @i <= n - 1)
+        invariant @ ok ==> (forall (k: Int) -> (0 <= k && k < @i) ==> !isDotDotAt(rel, k))
+        decreases n - @i
+    {
+        let idx = @i;
+        if (isDotDotAt(rel, idx)) {
+            ok <- false;
+            i <- n - 1
+        } else {
+            i <- idx + 1
+        }
+    };
+    @ok
+}
+
+/// Verified lemma: `rel` contains neither standalone `.` nor `..` traversal segments.
+pub verified def hasNoTraversalSeg(rel: String): Bool
+    ensures res -> res ==> (
+        (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> !isSingleDotAt(rel, k))
+        && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k))
+    )
+= hasNoSingleDotSeg(rel) && hasNoDotDotSeg(rel)
+
 /// Statically verified safety certificate for a normalized relative static path:
 /// proved by Z3 to guarantee no leading/trailing `/`, no `//`, no `\` or NUL/control
-/// bytes, and no `.` or `..` path-traversal segments anywhere in `rel`.
+/// bytes, no standalone `.` segments, and no `..` path-traversal segments anywhere in `rel`.
 pub verified def isSafeRelPath(rel: String): Bool
     ensures res -> res ==> (
         (strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47))
@@ -305,6 +339,7 @@ pub verified def isSafeRelPath(rel: String): Bool
             strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
         ))
         && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
+        && (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> !isSingleDotAt(rel, k))
         && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k))
     )
 = {
@@ -321,61 +356,74 @@ pub verified def isSafeRelPath(rel: String): Bool
 /// Normalize a raw URL request path into a traversal-free relative static path.
 ///
 /// Percent-decodes the path (rejecting `%00`), splits segments via SIMD `spanFindByte`,
-/// rejects any `.` / `..` / `\` / control byte segment, and verifies the final result
-/// with the Z3-proved `isSafeRelPath` certificate.
-pub verified def normalizeStaticRelPath(rawPath: String): Result String String =
-    match percentDecode(rawPath) {
-        Err(e) -> Err(e),
-        Ok(decoded) -> {
-            let sp = strSpan(decoded);
-            let n = strLen(decoded);
-            let out = bufNew();
-            let first = cell true;
-            let err: Cell (Option String) = cell None;
-            let i = cell 0;
-            while (@i < n)
-                invariant 0 <= @i && @i <= n
-                decreases n - @i
-            {
-                let start = @i;
-                let b0 = strByteAt(decoded, start);
-                if (b0 == 47) {
+/// rejects any `.`, `..`, `\`, or control-byte segment, and certifies the returned string
+/// through the Z3-proved `isSafeRelPath` certificate before returning `Ok(rel)`.
+/// All loop bounds, slices, and termination measures are Z3-proved.
+pub verified def normalizeStaticRelPath(rawPath: String): Result String String
+    ensures res -> match res {
+        Ok(rel) -> (strLen(rel) == 0 || (strByteAt(rel, 0) != 47 && strByteAt(rel, strLen(rel) - 1) != 47))
+            && (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> (
+                strByteAt(rel, k) >= 32 && strByteAt(rel, k) != 127 && strByteAt(rel, k) != 92
+            ))
+            && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !(strByteAt(rel, k) == 47 && strByteAt(rel, k + 1) == 47))
+            && (forall (k: Int) -> (0 <= k && k < strLen(rel)) ==> !isSingleDotAt(rel, k))
+            && (forall (k: Int) -> (0 <= k && k < strLen(rel) - 1) ==> !isDotDotAt(rel, k)),
+        Err(_) -> true,
+    }
+= match percentDecode(rawPath) {
+    Err(e) -> Err(e),
+    Ok(decoded) -> {
+        let sp = strSpan(decoded);
+        let n = strLen(decoded);
+        let out = bufNew();
+        let first = cell true;
+        let hasErr = cell false;
+        let errMsg = cell "";
+        let i = cell 0;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            decreases n - @i
+        {
+            let start = @i;
+            let b0 = strByteAt(decoded, start);
+            if (b0 == 47) {
+                i <- start + 1
+            } else if (b0 == 92) {
+                hasErr <- true;
+                errMsg <- "backslash not allowed in static path";
+                i <- n
+            } else {
+                let nextSlash = findByteBounded(sp, n, start, 47);
+                let endIdx = if (nextSlash < 0) n else nextSlash;
+                if (endIdx <= start) {
                     i <- start + 1
-                } else if (b0 == 92) {
-                    err <- Some("backslash not allowed in static path");
-                    i <- n
                 } else {
-                    let nextSlash = findByteBounded(sp, n, start, 47);
-                    let endIdx = if (nextSlash < 0) n else nextSlash;
-                    if (endIdx <= start) {
-                        i <- start + 1
+                    let seg = strSlice(decoded, start, endIdx);
+                    if (!isSafePathSegment(seg)) {
+                        hasErr <- true;
+                        errMsg <- "unsafe path segment rejected: " + seg;
+                        i <- n
                     } else {
-                        let seg = strSlice(decoded, start, endIdx);
-                        if (!isSafePathSegment(seg)) {
-                            err <- Some("unsafe path segment rejected: " + seg);
-                            i <- n
+                        if (!@first) {
+                            bufPushByte(out, 47)
                         } else {
-                            if (!@first) {
-                                bufPushByte(out, 47)
-                            } else {
-                                first <- false
-                            };
-                            bufPushStr(out, seg);
-                            i <- endIdx
-                        }
+                            first <- false
+                        };
+                        bufPushStr(out, seg);
+                        i <- endIdx
                     }
                 }
-            };
-            match @err {
-                Some(msg) -> Err(msg),
-                None -> {
-                    let rel = bufToString(out);
-                    if (isSafeRelPath(rel)) Ok(rel)
-                    else Err("normalized path failed safety check")
-                },
             }
-        },
-    }
+        };
+        if (@hasErr) {
+            Err(@errMsg)
+        } else {
+            let rel = bufToString(out);
+            if (isSafeRelPath(rel)) Ok(rel)
+            else Err("normalized path failed safety check")
+        }
+    },
+}
 
 /// Strip trailing `/` bytes from a non-empty root directory path (preserving `"/"`).
 pub verified def trimTrailingSlashes(dir: String): String
@@ -393,11 +441,11 @@ pub verified def trimTrailingSlashes(dir: String): String
     strSlice(dir, 0, @end)
 }
 
-/// Resolve a raw HTTP request path strictly within `rootDir`.
+/// Resolve a raw HTTP request path lexically within `rootDir`.
 ///
 /// If the normalized relative path is empty (e.g. `"/"`), appends `defaultFile`
 /// (validated via `isSafePathSegment`, e.g. `"index.html"`).
-/// Guarantees the resolved path stays strictly inside `rootDir` with no `..` traversal.
+/// Callers opening files on disk must also enforce filesystem symlink/root containment.
 pub verified def resolveStaticPath(rootDir: String, rawPath: String, defaultFile: String): Result String String
     requires strLen(rootDir) > 0
 = if (!isSafePathSegment(defaultFile)) {

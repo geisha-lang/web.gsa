@@ -10,16 +10,18 @@
 /// - `BearerAuthLayer`: HMAC-SHA256 bearer token verification via `crypto.gsa` + `constantTimeEq`
 /// - `LoggerLayer`: structured access logging (stdout or `Send`-safe sink)
 
-use std.str.{intToStr, strContains}
+use std.list.{listRev}
+use std.str.{intToStr, strContains, strJoin, strStartsWith}
 use std.sync.{AtomicInt, atomicNew, atomicAdd}
 use compress.{Bytes as CompBytes, MkBytes as CompMkBytes, bytesFromString, gzipCompressLevel}
 use crypto.{hmacSha256Hex, constantTimeEq, base64UrlEncodeNoPad, base64UrlDecode}
 use web.core.{
-    Method, Options, Request, Response, ResponseBody,
+    Method, Options, Headers, Request, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes,
     ApiError, Unauthorized,
     Layer, IntoResponse, intoResponse,
-    headersGet, headersHas, headersSet,
+    headersGet, headersGetAll, headersHas, headersSet,
+    isBodylessStatus,
     methodToString, requestExtension, requestSetExtension, requestSetHeader,
     responseEmpty, responseSetHeader,
 }
@@ -61,13 +63,81 @@ pub def corsLayerAllowOrigin(origin: String): CorsLayer = CorsLayer {
     maxAgeSeconds: 600,
 }
 
-def appendVary(resp: Response, token: String): Response =
-    match headersGet(resp.headers, "vary") {
-        None -> responseSetHeader(resp, "vary", token),
-        Some(existing) ->
-            if (strContains(asciiLower(existing), asciiLower(token))) resp
-            else responseSetHeader(resp, "vary", existing + ", " + token),
+def tokenListContainsCi(tokens: List String, targetLower: String): Bool = match tokens {
+    Nil -> false,
+    Cons(t, rest) -> if (asciiLower(t) == targetLower) true else tokenListContainsCi(rest, targetLower),
+}
+
+def appendVary(resp: Response, token: String): Response = {
+    let tokTrim = trimOws(token);
+    if (strLen(tokTrim) == 0) {
+        resp
+    } else {
+        let allLines = headersGetAll(resp.headers, "vary");
+        let tokensRev: Cell (List String) = cell Nil;
+        let hasStar = cellNew(tokTrim == "*");
+        let curLine = cell allLines;
+        while (match @curLine { Nil -> false, Cons(_, _) -> true }) {
+            match @curLine {
+                Nil -> (),
+                Cons(line, restLines) -> {
+                    curLine <- restLines;
+                    let n = strLen(line);
+                    let i = cell 0;
+                    while (@i < n) {
+                        let start = @i;
+                        let comma = cell start;
+                        while (@comma < n && strByteAt(line, @comma) != 44) {
+                            comma <- @comma + 1
+                        };
+                        let endIdx = @comma;
+                        let item = trimOws(strSlice(line, start, endIdx));
+                        if (item == "*") {
+                            hasStar <- true
+                        } else if (strLen(item) > 0 && !tokenListContainsCi(@tokensRev, asciiLower(item))) {
+                            tokensRev <- Cons(item, @tokensRev)
+                        } else ();
+                        i <- if (endIdx < n) endIdx + 1 else n
+                    }
+                },
+            }
+        };
+        if (@hasStar) {
+            responseSetHeader(resp, "vary", "*")
+        } else {
+            let finalRev = if (tokenListContainsCi(@tokensRev, asciiLower(tokTrim))) {
+                @tokensRev
+            } else {
+                Cons(tokTrim, @tokensRev)
+            };
+            responseSetHeader(resp, "vary", strJoin(listRev(finalRev), ", "))
+        }
     }
+}
+
+def deriveGzipEtag(etag: String): String = {
+    let t = trimOws(etag);
+    let inner = if (strStartsWith(t, "W/") || strStartsWith(t, "w/")) {
+        strSlice(t, 2, strLen(t))
+    } else {
+        t
+    };
+    let n = strLen(inner);
+    if (n >= 2 && strByteAt(inner, 0) == 34 && strByteAt(inner, n - 1) == 34) {
+        "W/\"" + strSlice(inner, 1, n - 1) + "-gzip\""
+    } else {
+        "W/\"" + inner + "-gzip\""
+    }
+}
+
+def applyGzipHeaders(baseHdrs: Headers, gzLen: Int): Headers = {
+    let h1 = headersSet(baseHdrs, "content-encoding", "gzip");
+    let h2 = headersSet(h1, "content-length", intToStr(gzLen));
+    match headersGet(h2, "etag") {
+        Some(et) -> headersSet(h2, "etag", deriveGzipEtag(et)),
+        None -> h2,
+    }
+}
 
 def applyCorsHeaders(cfg: CorsLayer, resp: Response): Response = {
     let r1 = responseSetHeader(resp, "access-control-allow-origin", cfg.allowOrigin);
@@ -235,7 +305,13 @@ def compBytesToImmArray(cb: CompBytes): ImmArray Int = match cb {
 pub instance Layer GzipLayer s {
     def applyLayer(cfg: GzipLayer, next) = (req: Request, st) -> {
         let resp: Response = next(req, st);
-        if (headersHas(resp.headers, "content-encoding")) {
+        // Never compress already-encoded, bodyless, or partial 206/Content-Range responses (RFC 9110 §8.8.3.3).
+        if (
+            headersHas(resp.headers, "content-encoding")
+            || isBodylessStatus(resp.status)
+            || resp.status == 206
+            || headersHas(resp.headers, "content-range")
+        ) {
             resp
         } else {
             let clientAccepts = match headersGet(req.parts.headers, "accept-encoding") {
@@ -252,11 +328,9 @@ pub instance Layer GzipLayer s {
                             Err(_) -> respVary,
                             Ok(gz) -> {
                                 let gzArr = compBytesToImmArray(gz);
-                                let h1 = headersSet(respVary.headers, "content-encoding", "gzip");
-                                let h2 = headersSet(h1, "content-length", intToStr(immArrayLen(gzArr)));
                                 Response {
                                     status: respVary.status,
-                                    headers: h2,
+                                    headers: applyGzipHeaders(respVary.headers, immArrayLen(gzArr)),
                                     body: BodyBytes(gzArr),
                                 }
                             },
@@ -272,11 +346,9 @@ pub instance Layer GzipLayer s {
                             Err(_) -> respVary,
                             Ok(gz) -> {
                                 let gzArr = compBytesToImmArray(gz);
-                                let h1 = headersSet(respVary.headers, "content-encoding", "gzip");
-                                let h2 = headersSet(h1, "content-length", intToStr(immArrayLen(gzArr)));
                                 Response {
                                     status: respVary.status,
-                                    headers: h2,
+                                    headers: applyGzipHeaders(respVary.headers, immArrayLen(gzArr)),
                                     body: BodyBytes(gzArr),
                                 }
                             },

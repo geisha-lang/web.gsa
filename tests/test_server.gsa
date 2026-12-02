@@ -13,22 +13,26 @@
 
 use std.buf.{bufNew, bufPushByte, bufToString}
 use std.str.{intToStr, strContains}
-use sys.fs.{mkdirAll, writeFile, removeDirAll}
-use sys.net.{TcpStream, tcpConnect, tcpWrite, tcpReadPtr, tcpSetReadTimeout, tcpClose}
-use sys.time.{nowMs}
+use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicStore}
+use std.task.{spawn}
+use sys.fs.{mkdirAll, writeFile, removeDirAll, removeFile}
+use sys.net.{TcpStream, tcpConnect, tcpWrite, tcpWritePtr, tcpReadPtr, tcpSetReadTimeout, tcpClose}
+use sys.proc.{command, run}
+use sys.time.{nowMs, monotonicMs, sleepMs}
 use compress.{MkBytes as CompMkBytes, gzipDecompress, bytesToString}
 use net.ws.{WsText, WsPing, WsPong, WsClose, wsConnect, wsSendTextMasked, wsRecv, wsSendClose, wsClose}
 use web.core.{
-    RequestParts, Response, Json, Path, Text,
+    RequestParts, Response, Json, Path, Text, Bytes,
     WsFrameText, WsFramePing, WsFrameClose, UpgradeConn,
     FromJson, ToJson,
-    headersGet, sseResponse, sseData, sseEvent,
-    get, post, with, buildRouter, routerLayer,
+    headersGet, responseText, responseSetHeader, sseResponse, sseData, sseEvent,
+    get, post, head, with, buildRouter, routerLayer,
 }
 use web.layer.{gzipLayer, signBearerToken, bearerAuthLayer, corsLayerDefault}
 use web.request_id.{uuidV7RequestIdLayer}
 use web.server.{
-    ServerConfig, serverConfig, startServer, runningServerPort, stopServer,
+    ServerConfig, ShutdownStatus, ShutdownClean, ShutdownTimedOut,
+    serverConfig, startServer, runningServerPort, stopServer, stopServerGraceful,
     staticDirRoute, wsUpgrade,
 }
 use web.proto.{findHeaderEnd}
@@ -198,20 +202,139 @@ def extractHeaderLineValue(rawResp: String, lowerKeyPrefix: String): String = {
     @res
 }
 
+def sendRawBytesOnce(port: Int, rawBytes: ImmArray Int): ImmArray Int = {
+    let s = match tcpConnect("127.0.0.1", port) {
+        Ok(st) -> st,
+        Err(e) -> panic("tcpConnect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(s, 3000);
+    let n = immArrayLen(rawBytes);
+    let p = ptrAllocBytes(n);
+    let i = cell 0;
+    while (@i < n) {
+        ptrSetByte(p, @i, immArrayGet(rawBytes, @i) & 255);
+        i <- @i + 1
+    };
+    match tcpWritePtr(s, p, n) {
+        Ok(_) -> (),
+        Err(e) -> panic("tcpWritePtr failed: " + e),
+    };
+    let resp = readAllBytesFromStream(s);
+    tcpClose(s);
+    resp
+}
+
+def wsWriteRawClientFrame(
+    stream: TcpStream,
+    fin: Bool,
+    opcode: Int,
+    masked: Bool,
+    payload: String,
+): Void = {
+    let plen = strLen(payload);
+    let hdrLen = if (masked) 6 else 2;
+    let total = hdrLen + plen;
+    let p = ptrAllocBytes(total);
+    let b0 = (if (fin) 128 else 0) | (opcode & 15);
+    let b1 = (if (masked) 128 else 0) | (plen & 127);
+    ptrSetByte(p, 0, b0);
+    ptrSetByte(p, 1, b1);
+    let m0 = 0x37;
+    let m1 = 0xfa;
+    let m2 = 0x21;
+    let m3 = 0x3d;
+    if (masked) {
+        ptrSetByte(p, 2, m0);
+        ptrSetByte(p, 3, m1);
+        ptrSetByte(p, 4, m2);
+        ptrSetByte(p, 5, m3)
+    } else ();
+    let i = cell 0;
+    while (@i < plen) {
+        let idx = @i;
+        let raw = strByteAt(payload, idx) & 255;
+        let outB = if (masked) {
+            let mk = if ((idx & 3) == 0) m0
+                else if ((idx & 3) == 1) m1
+                else if ((idx & 3) == 2) m2
+                else m3;
+            raw ^ mk
+        } else {
+            raw
+        };
+        ptrSetByte(p, hdrLen + idx, outB);
+        i <- idx + 1
+    };
+    match tcpWritePtr(stream, p, total) {
+        Ok(_) -> (),
+        Err(e) -> panic("wsWriteRawClientFrame failed: " + e),
+    }
+}
+
+def wsReadServerFrameSimple(stream: TcpStream): (Int, String) = {
+    let one = ptrAllocBytes(1);
+    let b0Cell = cell 0;
+    let b1Cell = cell 0;
+    let got = cell 0;
+    while (@got < 2) {
+        match tcpReadPtr(stream, one, 1) {
+            Ok(n) if (n == 1) -> {
+                if (@got == 0) b0Cell <- ptrByteAt(one, 0) & 255
+                else b1Cell <- ptrByteAt(one, 0) & 255;
+                got <- @got + 1
+            },
+            _ -> panic("EOF reading ws server frame header"),
+        }
+    };
+    let b0 = @b0Cell;
+    let b1 = @b1Cell;
+    let opcode = b0 & 15;
+    let plen = b1 & 127;
+    let out = bufNew();
+    let rem = cell plen;
+    let tmp = ptrAllocBytes(256);
+    while (@rem > 0) {
+        let want = if (@rem > 256) 256 else @rem;
+        match tcpReadPtr(stream, tmp, want) {
+            Ok(n) if (n > 0) -> {
+                let i = cell 0;
+                while (@i < n) {
+                    bufPushByte(out, ptrByteAt(tmp, @i) & 255);
+                    i <- @i + 1
+                };
+                rem <- @rem - n
+            },
+            _ -> panic("EOF reading ws server frame payload"),
+        }
+    };
+    (opcode, bufToString(out))
+}
+
 def testFullServer(): Void = {
-    let tmpDir = "/tmp/geisha_web_static_" + intToStr(i64ToInt(nowMs() & 2147483647i64));
+    let tag = intToStr(i64ToInt(nowMs() & 2147483647i64));
+    let tmpDir = "/tmp/geisha_web_static_" + tag;
+    let outsideFile = "/tmp/geisha_web_outside_" + tag + ".txt";
     let _ = mkdirAll(tmpDir);
     let staticContent = "0123456789abcdefghijklmnopqrstuvwxyz";
     match writeFile(tmpDir + "/hello.txt", staticContent) {
         Ok(_) -> (),
         Err(e) -> panic("writeFile failed: " + e),
     };
+    match writeFile(outsideFile, "TOP_SECRET_OUTSIDE") {
+        Ok(_) -> (),
+        Err(e) -> panic("writeFile outside failed: " + e),
+    };
+    let _ = run(command("ln", ["-s", outsideFile, tmpDir + "/escape.txt"]));
 
     let secret = "server-test-secret";
     let baseRouter = match buildRouter((), [
         get("/ping", () -> "pong"),
+        head("/explicit-head", () -> "should-never-appear-on-wire"),
+        get("/empty204", () -> (204, "should-never-appear-on-wire")),
+        get("/bad-header", () -> responseSetHeader(responseText(200, "ok"), "x-evil", "good\r\nInjected: 1")),
         post("/echo", (Json(req): Json EchoReq) -> Json(EchoResp { echo: req.msg, doubled: req.n * 2 })),
         post("/chunked", (Text(body): Text) -> "chunked:" + body),
+        post("/raw-bytes", (Bytes(bs): Bytes) -> "raw=" + intToStr(immArrayLen(bs))),
         get("/events", () -> sseResponse(emit -> {
             let _ = emit(sseData("tick-1"));
             let _ = emit(sseEvent("update", "tick-2"));
@@ -221,6 +344,7 @@ def testFullServer(): Void = {
             get("/protected", () -> "This is a protected gzip-compressible payload repeated repeated repeated repeated!"),
         ]),
         staticDirRoute("/static", tmpDir),
+        staticDirRoute("/:tenant/assets", tmpDir),
         get("/ws", (parts: RequestParts) -> wsUpgrade(parts, (conn: UpgradeConn) -> {
             let running = cell true;
             while (@running) {
@@ -405,13 +529,275 @@ def testFullServer(): Void = {
     let afterSlow = immToStr(sendRawOnce(port, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
     assertTrue("after_timeout_200", strContains(afterSlow, "HTTP/1.1 200 OK"));
 
-    // 9. Graceful shutdown
-    stopServer(srv);
+    // 9. P1-3: Raw header with embedded NUL byte MUST be rejected with 400
+    let nulPrefix = "GET /ping HTTP/1.1\r\nHost: a";
+    let nulSuffix = "b\r\nConnection: close\r\n\r\n";
+    let nulLen = strLen(nulPrefix) + 1 + strLen(nulSuffix);
+    let nulArr = arrayNew(nulLen, 0);
+    let ni = cell 0;
+    while (@ni < strLen(nulPrefix)) {
+        arraySet(nulArr, @ni, strByteAt(nulPrefix, @ni));
+        ni <- @ni + 1
+    };
+    arraySet(nulArr, strLen(nulPrefix), 0);
+    let nj = cell 0;
+    while (@nj < strLen(nulSuffix)) {
+        arraySet(nulArr, strLen(nulPrefix) + 1 + @nj, strByteAt(nulSuffix, @nj));
+        nj <- @nj + 1
+    };
+    let nulResp = immToStr(sendRawBytesOnce(port, arrayFreeze(nulArr)));
+    assertTrue("raw_nul_hdr_400", strContains(nulResp, "HTTP/1.1 400 Bad Request"));
+
+    // P1-3 body boundary: raw POST body A\0B (3 bytes) preserved for Bytes extractor, rejected for Text extractor
+    let buildNulBodyReq = (target: String) -> {
+        let head = "POST " + target + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+        let hn = strLen(head);
+        let arr = arrayNew(hn + 3, 0);
+        let k = cell 0;
+        while (@k < hn) {
+            arraySet(arr, @k, strByteAt(head, @k));
+            k <- @k + 1
+        };
+        arraySet(arr, hn, 65);
+        arraySet(arr, hn + 1, 0);
+        arraySet(arr, hn + 2, 66);
+        arrayFreeze(arr)
+    };
+    let binBodyResp = immToStr(sendRawBytesOnce(port, buildNulBodyReq("/raw-bytes")));
+    assertTrue("tcp_nul_body_bytes_200", strContains(binBodyResp, "HTTP/1.1 200 OK"));
+    assertTrue("tcp_nul_body_bytes_len3", strContains(binBodyResp, "raw=3"));
+    let txtBodyResp = immToStr(sendRawBytesOnce(port, buildNulBodyReq("/chunked")));
+    assertTrue("tcp_nul_body_text_400", strContains(txtBodyResp, "HTTP/1.1 400 Bad Request"));
+
+    // 10. P1-4 & P1-5: Outermost HEAD suppression (404, 405, explicit HEAD), 204 bodyless, invalid outgoing header -> 500
+    let head404 = immToStr(sendRawOnce(port, "HEAD /does-not-exist HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("srv_head_404_status", strContains(head404, "HTTP/1.1 404 Not Found"));
+    assertEq("srv_head_404_body_empty", strSlice(head404, findHeaderEnd(head404), strLen(head404)), "");
+
+    let head405 = immToStr(sendRawOnce(port, "HEAD /chunked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("srv_head_405_status", strContains(head405, "HTTP/1.1 405 Method Not Allowed"));
+    assertEq("srv_head_405_body_empty", strSlice(head405, findHeaderEnd(head405), strLen(head405)), "");
+
+    let headExp = immToStr(sendRawOnce(port, "HEAD /explicit-head HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("srv_head_exp_status", strContains(headExp, "HTTP/1.1 200 OK"));
+    assertEq("srv_head_exp_body_empty", strSlice(headExp, findHeaderEnd(headExp), strLen(headExp)), "");
+
+    let resp204 = immToStr(sendRawOnce(port, "GET /empty204 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("srv_204_status", strContains(resp204, "HTTP/1.1 204 No Content"));
+    assertTrue("srv_204_no_cl", !strContains(resp204, "content-length:"));
+    assertEq("srv_204_body_empty", strSlice(resp204, findHeaderEnd(resp204), strLen(resp204)), "");
+
+    let badHdrResp = immToStr(sendRawOnce(port, "GET /bad-header HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("srv_bad_hdr_500", strContains(badHdrResp, "HTTP/1.1 500 Internal Server Error"));
+    assertTrue("srv_bad_hdr_no_inject", !strContains(badHdrResp, "Injected:"));
+
+    // 11. P1-10: Expect: 100-continue sends interim 100 Continue before reading body; unknown Expect -> 417
+    let expConn = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("expect connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(expConn, 2000);
+    let _ = tcpWrite(
+        expConn,
+        "POST /chunked HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+    );
+    let interim = readOneHttpResponse(expConn);
+    assertTrue("expect_100_interim", strContains(interim, "HTTP/1.1 100 Continue"));
+    let _ = tcpWrite(expConn, "hello");
+    let after100 = immToStr(readAllBytesFromStream(expConn));
+    tcpClose(expConn);
+    assertTrue("expect_100_final_200", strContains(after100, "HTTP/1.1 200 OK"));
+    assertTrue("expect_100_final_body", strContains(after100, "chunked:hello"));
+
+    let exp417 = immToStr(sendRawOnce(
+        port,
+        "POST /chunked HTTP/1.1\r\nHost: localhost\r\nExpect: something-else\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("expect_417", strContains(exp417, "HTTP/1.1 417 Expectation Failed"));
+
+    // 12. P2-3: Malformed chunked trailer line -> 400
+    let badTrailerResp = immToStr(sendRawOnce(
+        port,
+        "POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nBad Trailer : x\r\n\r\n",
+    ));
+    assertTrue("bad_trailer_400", strContains(badTrailerResp, "HTTP/1.1 400 Bad Request"));
+
+    // 13. P2-4: HTTP/1.0 streaming uses close-delimited body (NO Transfer-Encoding: chunked)
+    let sse10 = immToStr(sendRawOnce(port, "GET /events HTTP/1.0\r\nHost: localhost\r\n\r\n"));
+    assertTrue("sse10_200", strContains(sse10, "HTTP/1.1 200 OK"));
+    assertTrue("sse10_no_chunked", !strContains(sse10, "transfer-encoding: chunked"));
+    assertTrue("sse10_has_tick1", strContains(sse10, "data: tick-1\n\n"));
+
+    // 14. P1-6, P2-5, P2-6: Static files (weak list If-None-Match, If-Range, unknown Range unit, named filepath, symlink escape)
+    let stWeakList304 = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: W/\"other\", W/" + etag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_weak_list_304", strContains(stWeakList304, "HTTP/1.1 304 Not Modified"));
+
+    // If-Range with weak ETag MUST serve full 200 OK (not 206)
+    let stIfRangeWeak = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-6\r\nIf-Range: W/" + etag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_ifrange_weak_200", strContains(stIfRangeWeak, "HTTP/1.1 200 OK"));
+    assertTrue("static_ifrange_weak_full", strContains(stIfRangeWeak, staticContent));
+
+    // If-Range with matching strong ETag serves 206
+    let stIfRangeMatch = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-6\r\nIf-Range: " + etag + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_ifrange_match_206", strContains(stIfRangeMatch, "HTTP/1.1 206 Partial Content"));
+
+    // Unknown range unit MUST be ignored (200 OK, NOT 416)
+    let stUnknownUnit = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: items=0-3\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_unknown_unit_200", strContains(stUnknownUnit, "HTTP/1.1 200 OK"));
+
+    // Out-of-bounds byte range -> 416
+    let st416 = immToStr(sendRawOnce(
+        port,
+        "GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=999-1000\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_416", strContains(st416, "HTTP/1.1 416 Range Not Satisfiable"));
+
+    // P2-5: staticDirRoute mounted under /:tenant/assets resolves named "filepath" param
+    let stTenant = immToStr(sendRawOnce(
+        port,
+        "GET /acme/assets/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_named_param_200", strContains(stTenant, "HTTP/1.1 200 OK"));
+    assertTrue("static_named_param_body", strContains(stTenant, staticContent));
+
+    // P2-6: Symlink inside tmpDir pointing outside root MUST be blocked with 403 Forbidden
+    let stSymlink = immToStr(sendRawOnce(
+        port,
+        "GET /static/escape.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_symlink_403", strContains(stSymlink, "HTTP/1.1 403 Forbidden"));
+    assertTrue("static_symlink_no_secret", !strContains(stSymlink, "TOP_SECRET_OUTSIDE"));
+
+    // 15. P1-11: Strict WebSocket handshake validation + fragmented masked message + interleaved Ping + unmasked rejection
+    let wsBadKey = immToStr(sendRawOnce(
+        port,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: c2hvcnQ=\r\n\r\n",
+    ));
+    assertTrue("ws_bad_key_400", strContains(wsBadKey, "HTTP/1.1 400 Bad Request"));
+
+    let wsBadTok = immToStr(sendRawOnce(
+        port,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: notwebsocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    ));
+    assertTrue("ws_bad_tok_400", strContains(wsBadTok, "HTTP/1.1 400 Bad Request"));
+
+    // Fragmented masked client message with interleaved masked Ping
+    let wsFrag = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("wsFrag connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(wsFrag, 2000);
+    let _ = tcpWrite(
+        wsFrag,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    );
+    let ws101 = readOneHttpResponse(wsFrag);
+    assertTrue("ws_frag_101", strContains(ws101, "HTTP/1.1 101 Switching Protocols"));
+    wsWriteRawClientFrame(wsFrag, false, 1, true, "hello ");
+    wsWriteRawClientFrame(wsFrag, true, 9, true, "ping-mid");
+    wsWriteRawClientFrame(wsFrag, true, 0, true, "fragmented");
+    let (opPong, pongPay) = wsReadServerFrameSimple(wsFrag);
+    assertTrue("ws_interleaved_pong_op", opPong == 10);
+    assertEq("ws_interleaved_pong_pay", pongPay, "ping-mid");
+    let (opEcho, echoPay) = wsReadServerFrameSimple(wsFrag);
+    assertTrue("ws_frag_echo_op", opEcho == 1);
+    assertEq("ws_frag_echo_pay", echoPay, "ws-echo:hello fragmented");
+    // Unmasked client frame MUST trigger server Close 1002
+    wsWriteRawClientFrame(wsFrag, true, 1, false, "unmasked!");
+    let (opClose, _) = wsReadServerFrameSimple(wsFrag);
+    assertTrue("ws_unmasked_close", opClose == 8);
+    tcpClose(wsFrag);
+
+    // 16. Clean graceful shutdown returns ShutdownClean
+    let stClean = stopServerGraceful(srv);
+    assertTrue("shutdown_clean", match stClean { ShutdownClean -> true, ShutdownTimedOut { remainingConns: _ } -> false });
+    let _ = removeFile(outsideFile);
     let _ = removeDirAll(tmpDir);
     ()
 }
 
+/// P2-4 (`maxRequestsPerConn` close header) & P1-8 (bounded `shutdownGraceMs` timeout)
+def testMaxReqAndBoundedShutdown(): Void = {
+    let inHandler = atomicNew(0);
+    let r0 = match buildRouter((), [
+        get("/fast", () -> "ok"),
+        get("/slow", () -> {
+            atomicStore(inHandler, 1);
+            sleepMs(350);
+            "done"
+        }),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let cfg0 = serverConfig("127.0.0.1", 0);
+    let cfg = ServerConfig {
+        host: cfg0.host,
+        port: 0,
+        maxConns: 8,
+        ioWorkers: 2,
+        keepAliveTimeoutMs: 500,
+        readTimeoutMs: 500,
+        writeTimeoutMs: 1000,
+        maxHeaderBytes: cfg0.maxHeaderBytes,
+        maxHeaderCount: cfg0.maxHeaderCount,
+        maxBodyBytes: 4096i64,
+        maxRequestsPerConn: 2,
+        shutdownGraceMs: 40,
+    };
+    let srv = match startServer(cfg, r0) {
+        Ok(s) -> s,
+        Err(e) -> panic("startServer2 failed: " + e),
+    };
+    let port = runningServerPort(srv);
+
+    // P2-4: 1st request keeps connection alive, 2nd (maxRequestsPerConn) sends Connection: close
+    let c = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+    let _ = tcpSetReadTimeout(c, 2000);
+    let _ = tcpWrite(c, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    let r1 = readOneHttpResponse(c);
+    assertTrue("maxreq_1_ka", strContains(r1, "connection: keep-alive"));
+    let _ = tcpWrite(c, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    let r2 = immToStr(readAllBytesFromStream(c));
+    tcpClose(c);
+    assertTrue("maxreq_2_close", strContains(r2, "connection: close"));
+
+    // P1-8: Launch a slow in-flight request (350ms), then call stopServerGraceful with 40ms grace.
+    // Must return ShutdownTimedOut promptly (< 280ms) instead of blocking indefinitely.
+    let _ = spawn(() -> {
+        let _ = sendRawOnce(port, "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        ()
+    });
+    let waitStart = monotonicMs();
+    while (atomicLoad(inHandler) == 0 && monotonicMs() - waitStart < 1000i64) {
+        sleepMs(5)
+    };
+    assertTrue("slow_handler_entered", atomicLoad(inHandler) == 1);
+    let t0 = monotonicMs();
+    let shutRes = stopServerGraceful(srv);
+    let elapsed = monotonicMs() - t0;
+    assertTrue("bounded_shutdown_timedout", match shutRes { ShutdownTimedOut { remainingConns } -> remainingConns >= 1, ShutdownClean -> false });
+    assertTrue("bounded_shutdown_prompt", elapsed < 280i64);
+    sleepMs(350)
+}
+
 pub def main(): Void = {
     testFullServer();
+    testMaxReqAndBoundedShutdown();
     printLn("PASS [test_server]")
 }

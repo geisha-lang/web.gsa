@@ -1,12 +1,21 @@
 /// Cross-target (`wasm-gc` & `js`) Cloudflare Worker example powered by
 /// `web.core` + `web.layer` + `web.worker` (zero C / zero `sys.net` dependencies).
+///
+/// Reuses a singleton `Router` and `RequestIdLayer` counter across requests in the same
+/// Worker isolate, and exposes binary-safe `fetchBinaryEntry` plus `ReadableStream` pull/cancel.
 
 use web.core.{
-    FromJson, ToJson, Path, Json,
+    FromJson, ToJson, Path, Json, Bytes, Response, ResponseBody, BodyFile,
+    Router,
+    responseText, responseBytes, responseAppendHeader, sseStream, sseData,
     get, post, buildRouter, routerLayer,
 }
 use web.layer.{corsLayerDefault, requestIdLayerCounter, gzipLayer}
-use web.worker.{handleFetch}
+use web.worker.{
+    handleFetch, handleFetchBinary,
+    workerStreamPull as coreWorkerStreamPull,
+    workerStreamCancel as coreWorkerStreamCancel,
+}
 
 pub data GreetReq : FromJson {
     name: String,
@@ -23,24 +32,93 @@ def helloHandler(Path(who): Path String): Json GreetResp =
 def greetPostHandler(Json(req): Json GreetReq): Json GreetResp =
     Json(GreetResp { message: "welcome, " + req.name, target: "worker" })
 
-/// Exported Worker `fetch` entrypoint invoked from JS / Cloudflare Workers host glue.
+def compressHandler(): Json GreetResp =
+    Json(GreetResp {
+        message: "compressible-worker-payload-repeated-repeated-repeated-repeated-repeated-repeated",
+        target: "worker",
+    })
+
+def cookiesHandler(): Response = {
+    let r0 = responseText(200, "cookies-set");
+    let r1 = responseAppendHeader(r0, "set-cookie", "sid=abc123; Path=/; HttpOnly");
+    responseAppendHeader(r1, "set-cookie", "theme=dark; Path=/")
+}
+
+def echoBytesHandler(Bytes(bs): Bytes): Response =
+    responseBytes(200, "application/octet-stream", bs)
+
+def sseHandler(): Response = {
+    let step = cell 0;
+    sseStream(() -> {
+        let cur = @step;
+        if (cur == 0) {
+            step <- 1;
+            Some(sseData("chunk-1"))
+        } else if (cur == 1) {
+            step <- 2;
+            Some(sseData("line-a\nline-b"))
+        } else {
+            None
+        }
+    })
+}
+
+def unsupportedFileHandler(): Response = Response {
+    status: 200,
+    headers: responseText(200, "").headers,
+    body: BodyFile { path: "/etc/hosts", offset: intToI64(0), length: intToI64(10) },
+}
+
+// Singleton Worker router instance: built once per isolate so the monotonic
+// RequestIdLayer counter persists across consecutive fetch invocations.
+def gWorkerApp: Cell (Option (Router ())) = cell None
+
+def getApp(): Router () = match @gWorkerApp {
+    Some(app) -> app,
+    None -> {
+        let base = match buildRouter((), [
+            get("/hello/:who", helloHandler),
+            post("/greet", greetPostHandler),
+            get("/compress", compressHandler),
+            get("/cookies", cookiesHandler),
+            post("/echo-bytes", echoBytesHandler),
+            get("/sse", sseHandler),
+            get("/unsupported-file", unsupportedFileHandler),
+        ]) {
+            Ok(r) -> r,
+            Err(e) -> panic(e),
+        };
+        let app = routerLayer((corsLayerDefault(), (requestIdLayerCounter("edge"), gzipLayer(32, 6))), base);
+        gWorkerApp <- Some(app);
+        app
+    },
+}
+
+/// Binary-safe exported Worker `fetch` entrypoint (paired with `js/worker.mjs`).
+pub def fetchBinaryEntry(
+    method: String,
+    path: String,
+    query: String,
+    headersJson: String,
+    bodyBase64: String,
+): String =
+    handleFetchBinary(getApp(), method, path, query, headersJson, bodyBase64)
+
+/// Text-ingress exported Worker `fetch` entrypoint returning the lossless wire JSON.
 pub def fetchEntry(
     method: String,
     path: String,
     query: String,
     headersJson: String,
     body: String,
-): String = {
-    let base = match buildRouter((), [
-        get("/hello/:who", helloHandler),
-        post("/greet", greetPostHandler),
-    ]) {
-        Ok(r) -> r,
-        Err(e) -> panic(e),
-    };
-    let app = routerLayer((corsLayerDefault(), (requestIdLayerCounter("edge"), gzipLayer(512, 6))), base);
-    handleFetch(app, method, path, query, headersJson, body)
-}
+): String =
+    handleFetch(getApp(), method, path, query, headersJson, body)
+
+/// Exported pull bridge for JS `ReadableStream`.
+pub def workerStreamPull(streamId: Int): String = coreWorkerStreamPull(streamId)
+
+/// Exported cancel bridge for JS `ReadableStream`.
+pub def workerStreamCancel(streamId: Int): Void = coreWorkerStreamCancel(streamId)
 
 pub def main(): Void =
-    printLn(fetchEntry("GET", "/hello/geisha", "", "{}", ""))
+    printLn(fetchEntry("GET", "/hello/geisha", "", "[]", ""))

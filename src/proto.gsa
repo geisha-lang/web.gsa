@@ -2,7 +2,8 @@
 ///
 /// Uses `std.simd.StrSpan` and `verified def` loop invariants/termination measures
 /// proved by Z3 via `geisha verify` to prevent out-of-bounds reads, integer overflow,
-/// CRLF header injection, and CL.TE / TE.CL HTTP Request Smuggling.
+/// CRLF header injection, malformed chunk extensions, Host smuggling, and CL.TE / TE.CL
+/// HTTP Request Smuggling.
 
 use std.buf.{bufNew, bufPushByte, bufToString}
 use std.list.{listLen, listRev}
@@ -14,11 +15,21 @@ pub data ProtoError {
     ProtoError { status: Int, message: String }
 }
 
+/// RFC 9112 §3.2 request-target classification.
+pub data TargetForm : Eq {
+    OriginForm,
+    AbsoluteForm,
+    AuthorityForm,
+    AsteriskForm,
+}
+
 /// Parsed HTTP/1.1 request line (`METHOD target HTTP/1.x`).
 pub data ParsedRequestLine {
     ParsedRequestLine {
         method: String,
         target: String,
+        targetForm: TargetForm,
+        authority: Option String,
         path: String,
         query: String,
         versionMinor: Int,
@@ -154,6 +165,159 @@ pub verified def isValidHeaderValue(s: String): Bool = {
     @ok
 }
 
+/// Validate a decimal TCP port string (`0..65535`, non-empty digits).
+pub verified def isValidPortStr(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0 || n > 5) {
+        false
+    } else {
+        let acc = cell 0;
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            decreases n - @i
+        {
+            let idx = @i;
+            let b = strByteAt(s, idx);
+            if (b < 48 || b > 57) {
+                ok <- false;
+                i <- n
+            } else {
+                let next = @acc * 10 + (b - 48);
+                if (next > 65535) {
+                    ok <- false;
+                    i <- n
+                } else {
+                    acc <- next;
+                    i <- idx + 1
+                }
+            }
+        };
+        @ok
+    }
+}
+
+/// Pure predicate for RFC 3986 `reg-name` host bytes (unreserved / sub-delims / `%`).
+pub verified def isHostRegByte(b: Int): Bool =
+    (b >= 48 && b <= 57)
+    || (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || b == 45 || b == 46 || b == 95 || b == 126 || b == 37
+
+/// Pure predicate for RFC 3986 IPv6 literal inner bytes (`0-9`, `a-f`, `A-F`, `:`, `.`).
+pub verified def isIpv6HostByte(b: Int): Bool =
+    (b >= 48 && b <= 57)
+    || (b >= 65 && b <= 70)
+    || (b >= 97 && b <= 102)
+    || b == 58 || b == 46
+
+/// Validate an RFC 9110 §7.2 `Host` header or URI authority (`uri-host [ ":" port ]`).
+///
+/// Supports IPv4/reg-name (`example.com:8080`) and bracketed IPv6 (`[::1]:8080`).
+/// Rejects empty values, userinfo (`@`), whitespace, slashes, and invalid ports.
+pub verified def isValidHostValue(host: String): Bool = {
+    let n = strLen(host);
+    if (n == 0 || n > 1024) {
+        false
+    } else if (strByteAt(host, 0) == 91) {
+        // Bracketed IPv6 literal: `[...]` optionally followed by `:port`
+        let sp = strSpan(host);
+        let closeB = findByteIn(sp, n, 1, 93);
+        if (closeB <= 1) {
+            false
+        } else {
+            let i = cell 1;
+            let ok = cell true;
+            while (@i < closeB)
+                invariant 1 <= @i && @i <= closeB
+                decreases closeB - @i
+            {
+                let idx = @i;
+                if (!isIpv6HostByte(strByteAt(host, idx))) {
+                    ok <- false;
+                    i <- closeB
+                } else {
+                    i <- idx + 1
+                }
+            };
+            if (!@ok) {
+                false
+            } else if (closeB == n - 1) {
+                true
+            } else if (strByteAt(host, closeB + 1) == 58) {
+                isValidPortStr(strSlice(host, closeB + 2, n))
+            } else {
+                false
+            }
+        }
+    } else {
+        let sp = strSpan(host);
+        let colon = findByteIn(sp, n, 0, 58);
+        let hostEnd = if (colon < 0) n else colon;
+        if (hostEnd == 0) {
+            false
+        } else {
+            let i = cell 0;
+            let ok = cell true;
+            while (@i < hostEnd)
+                invariant 0 <= @i && @i <= hostEnd
+                decreases hostEnd - @i
+            {
+                let idx = @i;
+                if (!isHostRegByte(strByteAt(host, idx))) {
+                    ok <- false;
+                    i <- hostEnd
+                } else {
+                    i <- idx + 1
+                }
+            };
+            if (!@ok) {
+                false
+            } else if (colon < 0) {
+                true
+            } else {
+                isValidPortStr(strSlice(host, colon + 1, n))
+            }
+        }
+    }
+}
+
+/// Validate RFC 3986 §3.1 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+pub verified def isValidUriScheme(scheme: String): Bool = {
+    let n = strLen(scheme);
+    if (n == 0 || n > 64) {
+        false
+    } else {
+        let b0 = strByteAt(scheme, 0);
+        let firstAlpha = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122);
+        if (!firstAlpha) {
+            false
+        } else {
+            let i = cell 1;
+            let ok = cell true;
+            while (@i < n)
+                invariant 1 <= @i && @i <= n
+                decreases n - @i
+            {
+                let idx = @i;
+                let b = strByteAt(scheme, idx);
+                let valid = (b >= 65 && b <= 90)
+                    || (b >= 97 && b <= 122)
+                    || (b >= 48 && b <= 57)
+                    || b == 43 || b == 45 || b == 46;
+                if (!valid) {
+                    ok <- false;
+                    i <- n
+                } else {
+                    i <- idx + 1
+                }
+            };
+            @ok
+        }
+    }
+}
+
 /// Find the end of the HTTP/1.1 header section (`\r\n\r\n`) using SIMD byte scanning.
 ///
 /// Returns the byte offset immediately after `\r\n\r\n` (where the body starts),
@@ -231,6 +395,12 @@ pub verified def findCrlf(raw: String, start: Int): Int
 
 /// Strictly parse an HTTP/1.1 (or HTTP/1.0) request line: `METHOD SP request-target SP HTTP/1.x`.
 ///
+/// Classifies all four RFC 9112 §3.2 request-target forms:
+/// - `OriginForm`: starts with `/` (e.g. `/api/users?page=1`)
+/// - `AbsoluteForm`: `scheme://authority[/path][?query]` (extracts `authority` and normalizes `path`)
+/// - `AsteriskForm`: `*` (valid only for `OPTIONS`)
+/// - `AuthorityForm`: `host:port` (valid only for `CONNECT`)
+///
 /// Rejects invalid method tokens, whitespace/control characters in request-target,
 /// overly long targets (> 8192 bytes -> `414`), and unsupported HTTP versions (`505`).
 pub verified def parseRequestLine(line: String): Result ParsedRequestLine ProtoError = {
@@ -281,25 +451,99 @@ pub verified def parseRequestLine(line: String): Result ParsedRequestLine ProtoE
                                 ti <- idx + 1
                             }
                         };
-                        if (!@targetOk) {
+                        if (!@targetOk || tn == 0) {
                             Err(ProtoError { status: 400, message: "invalid byte in request-target" })
-                        } else {
+                        } else if (strByteAt(target, 0) == 47) {
+                            // Origin-form: `/path[?query]`
                             let qPos = findByteIn(tsp, tn, 0, 63);
                             let (path, query) = if (qPos < 0) {
                                 (target, "")
                             } else {
                                 (strSlice(target, 0, qPos), strSlice(target, qPos + 1, tn))
                             };
-                            if (strLen(path) == 0) {
-                                Err(ProtoError { status: 400, message: "empty request path" })
+                            Ok(ParsedRequestLine {
+                                method: method,
+                                target: target,
+                                targetForm: OriginForm,
+                                authority: None,
+                                path: path,
+                                query: query,
+                                versionMinor: versionMinor,
+                            })
+                        } else if (target == "*") {
+                            if (method == "OPTIONS") {
+                                Ok(ParsedRequestLine {
+                                    method: method,
+                                    target: target,
+                                    targetForm: AsteriskForm,
+                                    authority: None,
+                                    path: "*",
+                                    query: "",
+                                    versionMinor: versionMinor,
+                                })
+                            } else {
+                                Err(ProtoError { status: 400, message: "asterisk-form target only allowed for OPTIONS" })
+                            }
+                        } else if (method == "CONNECT") {
+                            // Authority-form: `host:port`
+                            let colon = findByteIn(tsp, tn, 0, 58);
+                            if (colon <= 0 || !isValidHostValue(target)) {
+                                Err(ProtoError { status: 400, message: "invalid authority-form target for CONNECT" })
                             } else {
                                 Ok(ParsedRequestLine {
                                     method: method,
                                     target: target,
-                                    path: path,
-                                    query: query,
+                                    targetForm: AuthorityForm,
+                                    authority: Some(target),
+                                    path: target,
+                                    query: "",
                                     versionMinor: versionMinor,
                                 })
+                            }
+                        } else {
+                            // Absolute-form: `scheme://authority[/path][?query]`
+                            let colon = findByteIn(tsp, tn, 0, 58);
+                            if (
+                                colon <= 0
+                                || colon > tn - 3
+                                || strByteAt(target, colon + 1) != 47
+                                || strByteAt(target, colon + 2) != 47
+                            ) {
+                                Err(ProtoError { status: 400, message: "invalid request-target form" })
+                            } else {
+                                let scheme = strSlice(target, 0, colon);
+                                if (!isValidUriScheme(scheme)) {
+                                    Err(ProtoError { status: 400, message: "invalid URI scheme in request-target" })
+                                } else {
+                                    let authStart = colon + 3;
+                                    let slashPos = findByteIn(tsp, tn, authStart, 47);
+                                    let qPos = findByteIn(tsp, tn, authStart, 63);
+                                    let authEnd = if (slashPos >= 0 && (qPos < 0 || slashPos < qPos)) slashPos
+                                        else if (qPos >= 0) qPos
+                                        else tn;
+                                    let authStr = strSlice(target, authStart, authEnd);
+                                    if (!isValidHostValue(authStr)) {
+                                        Err(ProtoError { status: 400, message: "invalid authority in absolute-form request-target" })
+                                    } else {
+                                        let (path, query) = if (slashPos >= 0 && (qPos < 0 || slashPos < qPos)) {
+                                            if (qPos < 0) (strSlice(target, slashPos, tn), "")
+                                            else (strSlice(target, slashPos, qPos), strSlice(target, qPos + 1, tn))
+                                        } else if (qPos >= 0) {
+                                            ("/", strSlice(target, qPos + 1, tn))
+                                        } else {
+                                            ("/", "")
+                                        };
+                                        Ok(ParsedRequestLine {
+                                            method: method,
+                                            target: target,
+                                            targetForm: AbsoluteForm,
+                                            authority: Some(authStr),
+                                            path: path,
+                                            query: query,
+                                            versionMinor: versionMinor,
+                                        })
+                                    }
+                                }
                             }
                         }
                     }
@@ -337,9 +581,66 @@ pub verified def parseHeaderLine(line: String): Result RawHeader ProtoError = {
     }
 }
 
+/// Validate RFC 9112 §3.2 `Host` header cardinality and syntax.
+///
+/// - HTTP/1.1 requires exactly one `Host` header (0 or >= 2 returns `400`).
+/// - HTTP/1.0 allows 0 or 1 `Host` header (>= 2 returns `400`).
+/// - Present `Host` values must satisfy `isValidHostValue` (except empty `Host` on `AbsoluteForm`
+///   when the target already carries a validated authority).
+pub verified def validateRequestHost(
+    versionMinor: Int,
+    targetForm: TargetForm,
+    targetAuthority: Option String,
+    headers: List RawHeader,
+): Result (Option String) ProtoError = {
+    let cur = cell headers;
+    let hostCount = cell intToI64(0);
+    let hostVal = cell "";
+    let badSyntax = cell false;
+    let total = listLen(headers);
+    let i = cell 0;
+    while (@i < total)
+        invariant 0 <= @i && @i <= total
+        decreases total - @i
+    {
+        let idx = @i;
+        match @cur {
+            Nil -> (),
+            Cons(h, rest) -> {
+                cur <- rest;
+                if (h.name == "host") {
+                    hostCount <- @hostCount + intToI64(1);
+                    hostVal <- h.value;
+                    let allowEmptyAbs = strLen(h.value) == 0 && match (targetForm, targetAuthority) {
+                        (AbsoluteForm, Some(_)) -> true,
+                        _ -> false,
+                    };
+                    if (!allowEmptyAbs && !isValidHostValue(h.value)) {
+                        badSyntax <- true
+                    } else ()
+                } else ()
+            },
+        };
+        i <- idx + 1
+    };
+    let cnt = @hostCount;
+    if (cnt > intToI64(1)) {
+        Err(ProtoError { status: 400, message: "duplicate Host header" })
+    } else if (versionMinor == 1 && cnt == intToI64(0)) {
+        Err(ProtoError { status: 400, message: "missing required Host header" })
+    } else if (@badSyntax) {
+        Err(ProtoError { status: 400, message: "invalid Host header syntax" })
+    } else if (cnt == intToI64(1) && strLen(@hostVal) > 0) {
+        Ok(Some(@hostVal))
+    } else {
+        Ok(targetAuthority)
+    }
+}
+
 /// Strictly parse a non-negative ASCII decimal `Content-Length` integer into `Int64`.
 ///
-/// Rejects empty strings, signs (`+`/`-`), embedded spaces, non-digits, and `Int64` overflow.
+/// Allows arbitrary leading zeros up to the 1024-byte field limit; rejects empty strings,
+/// signs (`+`/`-`), embedded spaces, non-digits, and numeric `Int64` overflow.
 pub verified def parseContentLengthStrict(raw: String): Result Int64 ProtoError
     ensures res -> match res {
         Ok(v) -> v >= intToI64(0),
@@ -347,7 +648,7 @@ pub verified def parseContentLengthStrict(raw: String): Result Int64 ProtoError
     }
 = {
     let n = strLen(raw);
-    if (n == 0 || n > 19) {
+    if (n == 0 || n > 1024) {
         Err(ProtoError { status: 400, message: "invalid Content-Length" })
     } else {
         let acc = cell intToI64(0);
@@ -497,19 +798,82 @@ pub verified def validateTransferEncodingChunked(val: String): Result Bool Proto
     }
 }
 
-/// Resolve HTTP/1.1 request body framing strictly per RFC 9112 §6.3.
+/// Pure specification predicate: true iff `f`'s declared `Content-Length` (if any) is
+/// strictly positive and within `maxBodyBytes` (when `maxBodyBytes >= 0`).
+pub verified def isFramingWithinBudget(f: BodyFraming, maxBodyBytes: Int64): Bool = match f {
+    FramingEmpty -> true,
+    FramingChunked -> true,
+    FramingContentLength(n) -> n > intToI64(0) && (maxBodyBytes < intToI64(0) || n <= maxBodyBytes),
+}
+
+/// Pure decision helper combining framing flags with Z3-proved postconditions:
+/// - Rejects HTTP/1.0 `Transfer-Encoding` (`400`)
+/// - Rejects simultaneous `Transfer-Encoding` and `Content-Length` (`400`)
+/// - Enforces `0 < n <= maxBodyBytes` on `FramingContentLength(n)` (`413` on excess)
+pub verified def finalizeBodyFraming(
+    versionMinor: Int,
+    hasTe: Bool,
+    hasCl: Bool,
+    clVal: Int64,
+    maxBodyBytes: Int64,
+): Result BodyFraming ProtoError
+    ensures res -> match res {
+        Ok(f) -> isFramingWithinBudget(f, maxBodyBytes)
+            && !(hasTe && hasCl)
+            && !(hasTe && versionMinor == 0),
+        Err(_) -> true,
+    }
+= if (hasTe) {
+    if (versionMinor == 0) {
+        Err(ProtoError { status: 400, message: "Transfer-Encoding is not allowed in HTTP/1.0" })
+    } else if (hasCl) {
+        Err(ProtoError {
+            status: 400,
+            message: "request contains both Transfer-Encoding and Content-Length",
+        })
+    } else {
+        Ok(FramingChunked)
+    }
+} else if (!hasCl) {
+    Ok(FramingEmpty)
+} else if (clVal < intToI64(0)) {
+    Err(ProtoError { status: 400, message: "invalid Content-Length" })
+} else if (maxBodyBytes >= intToI64(0) && clVal > maxBodyBytes) {
+    Err(ProtoError { status: 413, message: "request payload too large" })
+} else if (clVal == intToI64(0)) {
+    Ok(FramingEmpty)
+} else {
+    Ok(FramingContentLength(clVal))
+}
+
+/// Resolve HTTP/1.x request body framing strictly per RFC 9112 §6.3.
 ///
-/// Security invariants enforced and statically checked:
-/// - Rejects any request carrying BOTH `Transfer-Encoding` and `Content-Length` (`400`).
-/// - Rejects conflicting/duplicate unequal `Content-Length` headers (`400`).
-/// - Rejects `Content-Length` exceeding `maxBodyBytes` when `maxBodyBytes >= 0` (`413`).
-/// - Rejects duplicate or non-`chunked` `Transfer-Encoding` (`400`/`501`).
-pub verified def resolveBodyFraming(headers: List RawHeader, maxBodyBytes: Int64): Result BodyFraming ProtoError = {
+/// Enforces:
+/// - Rejects `Transfer-Encoding` on HTTP/1.0 (`400`)
+/// - Rejects simultaneous `Transfer-Encoding` and `Content-Length` (`400`)
+/// - Rejects conflicting/duplicate unequal `Content-Length` headers (`400`)
+/// - Rejects `Content-Length > maxBodyBytes` when `maxBodyBytes >= 0` (`413`)
+/// - Rejects duplicate or non-`chunked` `Transfer-Encoding` (`400`/`501`)
+///
+/// Loop termination/bounds and the final framing decision (`finalizeBodyFraming`)
+/// are proved by Z3 via `geisha verify`.
+pub verified def resolveBodyFramingForVersion(
+    versionMinor: Int,
+    headers: List RawHeader,
+    maxBodyBytes: Int64,
+): Result BodyFraming ProtoError
+    ensures res -> match res {
+        Ok(f) -> isFramingWithinBudget(f, maxBodyBytes),
+        Err(_) -> true,
+    }
+= {
     let cur = cell headers;
     let hasTe = cell false;
     let hasCl = cell false;
     let clVal = cell intToI64(0);
-    let err: Cell (Option ProtoError) = cell None;
+    let hasErr = cell false;
+    let errStatus = cell 400;
+    let errMsg = cell "";
     let total = listLen(headers);
     let i = cell 0;
     while (@i < total)
@@ -517,75 +881,165 @@ pub verified def resolveBodyFraming(headers: List RawHeader, maxBodyBytes: Int64
         decreases total - @i
     {
         let idx = @i;
-        match @err {
-            Some(_) -> (),
-            None -> match @cur {
+        if (!@hasErr) {
+            match @cur {
                 Nil -> (),
                 Cons(h, rest) -> {
                     cur <- rest;
                     if (h.name == "transfer-encoding") {
-                        if (@hasTe) {
-                            err <- Some(ProtoError { status: 400, message: "duplicate Transfer-Encoding header" })
+                        if (versionMinor == 0) {
+                            hasErr <- true;
+                            errStatus <- 400;
+                            errMsg <- "Transfer-Encoding is not allowed in HTTP/1.0"
+                        } else if (@hasTe) {
+                            hasErr <- true;
+                            errStatus <- 400;
+                            errMsg <- "duplicate Transfer-Encoding header"
                         } else {
                             match validateTransferEncodingChunked(h.value) {
-                                Err(e) -> err <- Some(e),
+                                Err(e) -> {
+                                    hasErr <- true;
+                                    errStatus <- e.status;
+                                    errMsg <- e.message
+                                },
                                 Ok(_) -> hasTe <- true,
                             }
                         }
                     } else if (h.name == "content-length") {
                         match parseContentLengthHeaderValue(h.value) {
-                            Err(e) -> err <- Some(e),
+                            Err(e) -> {
+                                hasErr <- true;
+                                errStatus <- e.status;
+                                errMsg <- e.message
+                            },
                             Ok(v) ->
                                 if (v < intToI64(0)) {
-                                    err <- Some(ProtoError { status: 400, message: "negative Content-Length" })
+                                    hasErr <- true;
+                                    errStatus <- 400;
+                                    errMsg <- "negative Content-Length"
                                 } else if (!@hasCl) {
                                     hasCl <- true;
                                     clVal <- v
                                 } else if (@clVal != v) {
-                                    err <- Some(ProtoError {
-                                        status: 400,
-                                        message: "duplicate conflicting Content-Length headers",
-                                    })
+                                    hasErr <- true;
+                                    errStatus <- 400;
+                                    errMsg <- "duplicate conflicting Content-Length headers"
                                 } else (),
                         }
                     } else ()
                 },
-            },
-        };
+            }
+        } else ();
         i <- idx + 1
     };
-    match @err {
-        Some(e) -> Err(e),
-        None ->
-            if (@hasTe) {
-                if (@hasCl) {
-                    Err(ProtoError {
-                        status: 400,
-                        message: "request contains both Transfer-Encoding and Content-Length",
-                    })
-                } else {
-                    Ok(FramingChunked)
-                }
-            } else if (!@hasCl) {
-                Ok(FramingEmpty)
+    if (@hasErr) {
+        Err(ProtoError { status: @errStatus, message: @errMsg })
+    } else {
+        finalizeBodyFraming(versionMinor, @hasTe, @hasCl, @clVal, maxBodyBytes)
+    }
+}
+
+/// Resolve HTTP/1.1 request body framing strictly per RFC 9112 §6.3 (delegates to
+/// `resolveBodyFramingForVersion(1, headers, maxBodyBytes)`).
+pub verified def resolveBodyFraming(headers: List RawHeader, maxBodyBytes: Int64): Result BodyFraming ProtoError
+    ensures res -> match res {
+        Ok(f) -> isFramingWithinBudget(f, maxBodyBytes),
+        Err(_) -> true,
+    }
+= resolveBodyFramingForVersion(1, headers, maxBodyBytes)
+
+/// Validate RFC 9112 §7.1.1 chunk extensions (`*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`).
+///
+/// Expects `ext` starting at the first `;` byte. Accepts unknown well-formed extensions
+/// (token or quoted-string values) and rejects malformed syntax, unclosed quotes, empty names,
+/// or control bytes.
+pub verified def isValidChunkExt(ext: String): Bool = {
+    let n = strLen(ext);
+    if (n == 0) {
+        true
+    } else if (strByteAt(ext, 0) != 59) {
+        false
+    } else {
+        // State machine:
+        // 0 = expect ';' (skipping BWS)
+        // 1 = expect chunk-ext-name start (skipping BWS)
+        // 2 = inside chunk-ext-name (tchar)
+        // 3 = after chunk-ext-name (skip BWS; accept '=' or ';')
+        // 4 = expect chunk-ext-val start (skip BWS; accept '"' or tchar)
+        // 5 = inside token chunk-ext-val (tchar)
+        // 6 = inside quoted-string chunk-ext-val
+        // 7 = after '\' escape inside quoted-string
+        // 8 = after quoted-string closing '"' (skip BWS; accept ';')
+        let st = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n)
+            invariant 0 <= @i && @i <= n
+            decreases n - @i
+        {
+            let idx = @i;
+            let b = strByteAt(ext, idx);
+            let curSt = @st;
+            let isWs = b == 32 || b == 9;
+            if (curSt == 0) {
+                if (isWs) { () }
+                else if (b == 59) { st <- 1 }
+                else { ok <- false }
+            } else if (curSt == 1) {
+                if (isWs) { () }
+                else if (isTchar(b)) { st <- 2 }
+                else { ok <- false }
+            } else if (curSt == 2) {
+                if (isTchar(b)) { () }
+                else if (isWs) { st <- 3 }
+                else if (b == 61) { st <- 4 }
+                else if (b == 59) { st <- 1 }
+                else { ok <- false }
+            } else if (curSt == 3) {
+                if (isWs) { () }
+                else if (b == 61) { st <- 4 }
+                else if (b == 59) { st <- 1 }
+                else { ok <- false }
+            } else if (curSt == 4) {
+                if (isWs) { () }
+                else if (b == 34) { st <- 6 }
+                else if (isTchar(b)) { st <- 5 }
+                else { ok <- false }
+            } else if (curSt == 5) {
+                if (isTchar(b)) { () }
+                else if (isWs) { st <- 8 }
+                else if (b == 59) { st <- 1 }
+                else { ok <- false }
+            } else if (curSt == 6) {
+                if (b == 34) { st <- 8 }
+                else if (b == 92) { st <- 7 }
+                else if (b == 9 || (b >= 32 && b != 127)) { () }
+                else { ok <- false }
+            } else if (curSt == 7) {
+                if (b == 9 || (b >= 32 && b != 127)) { st <- 6 }
+                else { ok <- false }
             } else {
-                let n = @clVal;
-                if (n < intToI64(0)) {
-                    Err(ProtoError { status: 400, message: "invalid Content-Length" })
-                } else if (maxBodyBytes >= intToI64(0) && n > maxBodyBytes) {
-                    Err(ProtoError { status: 413, message: "request payload too large" })
-                } else if (n == intToI64(0)) {
-                    Ok(FramingEmpty)
-                } else {
-                    Ok(FramingContentLength(n))
-                }
-            },
+                // curSt == 8
+                if (isWs) { () }
+                else if (b == 59) { st <- 1 }
+                else { ok <- false }
+            };
+            if (!@ok) {
+                i <- n
+            } else {
+                i <- idx + 1
+            }
+        };
+        let endSt = @st;
+        @ok && (endSt == 2 || endSt == 3 || endSt == 5 || endSt == 8)
     }
 }
 
 /// Strictly parse an RFC 9112 §7.1 chunk-size line (`1*HEXDIG [ chunk-ext ]`).
 ///
-/// Rejects empty hex sizes, invalid bytes, overflow beyond `Int64`, or sizes > `maxChunkBytes` (`413`).
+/// Allows arbitrary leading zeros up to the 1024-byte line limit; validates any `;chunk-ext`
+/// syntax via `isValidChunkExt`; rejects empty hex sizes, invalid bytes, numeric `Int64`
+/// overflow, or sizes > `maxChunkBytes` (`413`).
 pub verified def parseChunkSizeLine(line: String, maxChunkBytes: Int64): Result Int64 ProtoError
     ensures res -> match res {
         Ok(sz) -> sz >= intToI64(0) && (maxChunkBytes < intToI64(0) || sz <= maxChunkBytes),
@@ -594,57 +1048,67 @@ pub verified def parseChunkSizeLine(line: String, maxChunkBytes: Int64): Result 
 = {
     let sp = strSpan(line);
     let n = strLen(line);
-    let semi = findByteIn(sp, n, 0, 59);
-    let hexEnd = if (semi < 0) n else semi;
-    let hexPart = trimOws(strSlice(line, 0, hexEnd));
-    let hn = strLen(hexPart);
-    if (hn == 0 || hn > 16) {
-        Err(ProtoError { status: 400, message: "invalid chunk size line" })
+    if (n == 0 || n > 1024) {
+        Err(ProtoError { status: 400, message: "invalid chunk size line length" })
     } else {
-        let acc = cell intToI64(0);
-        let i = cell 0;
-        let ok = cell true;
-        let maxDiv16 = 576460752303423487i64;
-        while (@i < hn)
-            invariant 0 <= @i && @i <= hn
-            invariant @ acc >= intToI64(0)
-            decreases hn - @i
-        {
-            let idx = @i;
-            let b = strByteAt(hexPart, idx);
-            let d = if (b >= 48 && b <= 57) b - 48
-                else if (b >= 65 && b <= 70) b - 55
-                else if (b >= 97 && b <= 102) b - 87
-                else -1;
-            if (d < 0) {
-                ok <- false;
-                i <- hn
-            } else {
-                let cur = @acc;
-                if (cur > maxDiv16) {
-                    ok <- false;
-                    i <- hn
-                } else {
-                    acc <- cur * intToI64(16) + intToI64(d);
-                    i <- idx + 1
-                }
-            }
-        };
-        if (!@ok) {
-            Err(ProtoError { status: 400, message: "invalid or overflowing chunk size" })
+        let semi = findByteIn(sp, n, 0, 59);
+        let extOk = if (semi < 0) true else isValidChunkExt(strSlice(line, semi, n));
+        if (!extOk) {
+            Err(ProtoError { status: 400, message: "malformed chunk extension" })
         } else {
-            let sz = @acc;
-            if (maxChunkBytes >= intToI64(0) && sz > maxChunkBytes) {
-                Err(ProtoError { status: 413, message: "chunked request payload too large" })
+            let hexEnd = if (semi < 0) n else semi;
+            let hexPart = trimOws(strSlice(line, 0, hexEnd));
+            let hn = strLen(hexPart);
+            if (hn == 0) {
+                Err(ProtoError { status: 400, message: "invalid chunk size line" })
             } else {
-                Ok(sz)
+                let acc = cell intToI64(0);
+                let i = cell 0;
+                let ok = cell true;
+                let maxDiv16 = 576460752303423487i64;
+                while (@i < hn)
+                    invariant 0 <= @i && @i <= hn
+                    invariant @ acc >= intToI64(0)
+                    decreases hn - @i
+                {
+                    let idx = @i;
+                    let b = strByteAt(hexPart, idx);
+                    let d = if (b >= 48 && b <= 57) b - 48
+                        else if (b >= 65 && b <= 70) b - 55
+                        else if (b >= 97 && b <= 102) b - 87
+                        else -1;
+                    if (d < 0) {
+                        ok <- false;
+                        i <- hn
+                    } else {
+                        let cur = @acc;
+                        if (cur > maxDiv16) {
+                            ok <- false;
+                            i <- hn
+                        } else {
+                            acc <- cur * intToI64(16) + intToI64(d);
+                            i <- idx + 1
+                        }
+                    }
+                };
+                if (!@ok) {
+                    Err(ProtoError { status: 400, message: "invalid or overflowing chunk size" })
+                } else {
+                    let sz = @acc;
+                    if (maxChunkBytes >= intToI64(0) && sz > maxChunkBytes) {
+                        Err(ProtoError { status: 413, message: "chunked request payload too large" })
+                    } else {
+                        Ok(sz)
+                    }
+                }
             }
         }
     }
 }
 
-/// Parse an entire HTTP/1.1 request head block (everything before `\r\n\r\n`),
-/// returning the parsed request line, lowercased headers, and validated body framing.
+/// Parse an entire HTTP/1.x request head block (everything before `\r\n\r\n`),
+/// returning the parsed request line, lowercased headers, and validated body framing
+/// (including RFC 9112 §3.2 Host cardinality/syntax and version-aware framing rules).
 pub verified def parseRequestHead(
     headBlock: String,
     maxHeaderCount: Int,
@@ -700,9 +1164,12 @@ pub verified def parseRequestHead(
                 Some(e) -> Err(e),
                 None -> {
                     let ordered = listRev(@hdrs);
-                    match resolveBodyFraming(ordered, maxBodyBytes) {
+                    match validateRequestHost(reqLine.versionMinor, reqLine.targetForm, reqLine.authority, ordered) {
                         Err(e) -> Err(e),
-                        Ok(framing) -> Ok((reqLine, ordered, framing)),
+                        Ok(_) -> match resolveBodyFramingForVersion(reqLine.versionMinor, ordered, maxBodyBytes) {
+                            Err(e) -> Err(e),
+                            Ok(framing) -> Ok((reqLine, ordered, framing)),
+                        },
                     }
                 },
             }

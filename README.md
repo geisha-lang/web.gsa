@@ -12,8 +12,8 @@ A zero-macro, statically typed, formally verified Web backend framework for [Gei
 | `web.layer` | `native` / `wasm-gc` / `js` | Pure `Send`-safe static-dispatch middleware: `CorsLayer`, `RequestIdLayer`, `GzipLayer` (`compress.gsa`), `BearerAuthLayer` (`crypto.gsa` HMAC-SHA256 + `constantTimeEq`), `LoggerLayer` |
 | `web.request_id` | `native` / `js` | `Send`-safe RFC 9562 UUID v7 `UuidV7RequestIdLayer` backed by `geisha-lang/uuid.gsa` |
 | `web.test` | `native` / `wasm-gc` / `js` | Zero-port, microsecond in-memory `TestClient` implementing `Service` |
-| `web.worker` | `native` / `wasm-gc` / `js` | Zero-C Cloudflare Workers adapter (`cloudflare.gsa`: `fromWorkerRequest`, `toWorkerResponse`, `handleFetch`) |
-| `web.server` | `native` | Native HTTP/1.1 server generic over `net.stream.ByteStream` with dedicated bounded `std.actor` I/O worker pool, `sys.net` socket timeouts / `TCP_NODELAY` / `tcpShutdown`, graceful `ShutdownHandle`, Keep-Alive, Chunked, SSE (`sseResponse`/`sseStream`), `sys.fs.withMmap` static files (`ETag`/`304`/`Range`), and RFC 6455 WebSocket upgrade (`net.ws.wsAcceptKey` + `WsConn`) |
+| `web.worker` | `native` / `wasm-gc` / `js` | Zero-C Cloudflare Workers adapter (`handleFetchBinary`, `workerStreamPull`/`workerStreamCancel`, lossless ordered header pairs, Base64 binary transport, `null` 204/205/304 bodies, explicit `WorkerError`, paired with [`js/worker.mjs`](js/worker.mjs) `createWebFetchHandler`) |
+| `web.server` | `native` | Native HTTP/1.1 server generic over `net.stream.ByteStream` with dedicated bounded `std.actor` I/O worker pool, raw-byte head validation, `Expect: 100-continue`, outermost `HEAD`/bodyless suppression & header validation, bounded `stopServerGraceful`, Keep-Alive, Chunked, SSE, atomic `withMmap` + POSIX `realpath` static files (`ETag`/`If-Range`/`If-None-Match`/`Range`), and RFC 6455 fragmented server-role WebSocket (`wsUpgrade` + `net.ws.wsAcceptKey`) |
 
 ## Quick Start
 
@@ -93,13 +93,14 @@ pub def main(): Void = {
 
 ```sh
 geisha fmt --check
+geisha fmt --check examples/worker/src/main.gsa
 geisha check
 geisha verify
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test --release
 
-# Cross-target Worker example (wasm-gc + js)
-(cd examples/worker && geisha build --target js && geisha build --target wasm-gc)
+# Cross-target Worker Fetch E2E (js + wasm-gc via js/worker.mjs)
+(cd examples/worker && geisha build --target js && node test_fetch.mjs js && geisha build --target wasm-gc && node test_fetch.mjs wasm-gc)
 ```
 
 ## License

@@ -5,9 +5,11 @@ use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
 use compress.{MkBytes as CompMkBytes, gzipDecompress, bytesToString}
 use cloudflare.worker.{Get as CfGet, Request as CfRequest}
 use web.core.{
-    Method, Get, Options, RequestParts, Response,
-    headersEmpty, headersSet, requestExtension,
-    get, with, buildRouter, routerLayer,
+    Method, Get, Post, Options, RequestParts, Response, Bytes,
+    BodyFile, BodyUpgrade,
+    headersEmpty, headersSet, headersAppend, requestExtension,
+    responseText, responseSetHeader, sseResponse, sseData,
+    get, post, with, buildRouter, routerLayer,
 }
 use web.layer.{
     corsLayerDefault, corsLayerAllowOrigin,
@@ -18,7 +20,11 @@ use web.layer.{
 }
 use web.request_id.{uuidV7RequestIdLayer, uuidV7RequestIdLayerDeterministic}
 use web.test.{testClient, testGet, testOptions, testRequest, testRespHeader}
-use web.worker.{fromWorkerRequest, toWorkerResponse, handleWorkerRequest, handleFetch}
+use web.worker.{
+    WorkerError, WorkerUnsupportedBody,
+    fromWorkerRequest, toWorkerResponse, handleWorkerRequest,
+    handleFetch, handleFetchBinary, workerStreamPull, workerStreamCancel,
+}
 
 def assertEq(label: String, got: String, want: String): Void =
     if (got != want) panic("FAIL [" + label + "]: got '" + got + "', want '" + want + "'") else ()
@@ -145,20 +151,64 @@ def testGzipAndBearerAuth(): Void = {
     let rPlain = testRequest(client, Get, "/secret", plainHdrs, "");
     assertEqInt("plain_200", rPlain.status, 200);
     assertTrue("plain_no_ce", match testRespHeader(rPlain, "content-encoding") { None -> true, Some(_) -> false });
-    assertEq("plain_body", rPlain.bodyText, expectedBody)
+    assertEq("plain_body", rPlain.bodyText, expectedBody);
+
+    // GzipLayer P2-11 regressions:
+    // 1. Vary: X-Accept-Encoding must NOT suppress appending Accept-Encoding (token-level check)
+    // 2. Strong ETag is weakened to W/"...-gzip" after compression
+    // 3. Vary: * is preserved as *
+    // 4. 206 Partial Content / Content-Range is NEVER compressed
+    let big = "Compressible response text repeated repeated repeated repeated repeated repeated!";
+    let gzEdgeBase = match buildRouter((), [
+        get("/vary-x", () -> {
+            let r0 = responseText(200, big);
+            let r1 = responseSetHeader(r0, "vary", "X-Accept-Encoding");
+            responseSetHeader(r1, "etag", "\"v1\"")
+        }),
+        get("/vary-star", () -> responseSetHeader(responseText(200, big), "vary", "*")),
+        get("/partial", () -> {
+            let r0 = responseText(206, big);
+            responseSetHeader(r0, "content-range", "bytes 0-79/100")
+        }),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let gzEdgeClient = testClient(routerLayer(gzipLayer(16, 6), gzEdgeBase));
+    let aeHdr = headersSet(headersEmpty(), "accept-encoding", "gzip");
+
+    let rVaryX = testRequest(gzEdgeClient, Get, "/vary-x", aeHdr, "");
+    assertEq("gz_varyx_ce", match testRespHeader(rVaryX, "content-encoding") { Some(v) -> v, None -> "" }, "gzip");
+    assertEq("gz_varyx_vary", match testRespHeader(rVaryX, "vary") { Some(v) -> v, None -> "" }, "X-Accept-Encoding, Accept-Encoding");
+    assertEq("gz_weak_etag", match testRespHeader(rVaryX, "etag") { Some(v) -> v, None -> "" }, "W/\"v1-gzip\"");
+
+    let rVaryStar = testRequest(gzEdgeClient, Get, "/vary-star", aeHdr, "");
+    assertEq("gz_vary_star", match testRespHeader(rVaryStar, "vary") { Some(v) -> v, None -> "" }, "*");
+
+    let rPartial = testRequest(gzEdgeClient, Get, "/partial", aeHdr, "");
+    assertEqInt("gz_206_status", rPartial.status, 206);
+    assertTrue("gz_206_no_ce", match testRespHeader(rPartial, "content-encoding") { None -> true, Some(_) -> false })
 }
 
 def testWorkerAdapter(): Void = {
     let router = match buildRouter((), [
-        get("/worker/ping", (parts: RequestParts) -> {
-            let ua = match testRespHeader(
-                testGet(testClient(match buildRouter((), [get("/x", () -> "x")]) { Ok(r) -> r, Err(e) -> panic(e) }), "/x"),
-                "content-type",
-            ) {
-                Some(_) -> "ok",
-                None -> "no",
-            };
-            "pong:" + parts.rawQuery + ":" + ua
+        get("/worker/ping", (parts: RequestParts) -> "pong:" + parts.rawQuery),
+        get("/worker/cookies", () -> {
+            let h0 = headersAppend(headersEmpty(), "set-cookie", "a=1; Path=/");
+            let h1 = headersAppend(h0, "set-cookie", "b=2; HttpOnly");
+            Response { status: 200, headers: h1, body: responseText(200, "cookies-ok").body }
+        }),
+        get("/worker/empty204", () -> (204, "ignored")),
+        post("/worker/bin", (Bytes(bs): Bytes) -> "binlen=" + intToStr(immArrayLen(bs))),
+        get("/worker/stream", () -> sseResponse(emit -> {
+            let _ = emit(sseData("chunk-1"));
+            let _ = emit(sseData("chunk-2"));
+            ()
+        })),
+        get("/worker/file", () -> Response {
+            status: 200,
+            headers: headersEmpty(),
+            body: BodyFile { path: "/etc/hosts", offset: 0i64, length: 10i64 },
         }),
     ]) {
         Ok(r) -> r,
@@ -174,12 +224,57 @@ def testWorkerAdapter(): Void = {
     };
     let webReq = fromWorkerRequest(cfReq);
     assertEq("wf_query_strip", webReq.parts.rawQuery, "k=v");
-    let cfResp = handleWorkerRequest(router, cfReq);
-    assertEqInt("wf_status", cfResp.resStatus, 200);
-    assertEq("wf_body", cfResp.resBody, "pong:k=v:ok");
-    let wire = handleFetch(router, "GET", "/worker/ping", "?a=1", "{}", "");
+    match handleWorkerRequest(router, cfReq) {
+        Ok(cfResp) -> {
+            assertEqInt("wf_status", cfResp.resStatus, 200);
+            assertEq("wf_body", cfResp.resBody, "pong:k=v")
+        },
+        Err(_) -> panic("expected Ok CfResponse"),
+    };
+
+    // BodyFile and BodyUpgrade MUST return explicit Err(WorkerUnsupportedBody)
+    let fileResp = Response {
+        status: 200,
+        headers: headersEmpty(),
+        body: BodyFile { path: "/tmp/a", offset: 0i64, length: 5i64 },
+    };
+    assertTrue("wf_file_err", match toWorkerResponse(fileResp) { Err(WorkerUnsupportedBody(_)) -> true, _ -> false });
+    let upgResp = Response {
+        status: 101,
+        headers: headersEmpty(),
+        body: BodyUpgrade { acceptKey: "abc", protocol: None, onUpgrade: _ -> () },
+    };
+    assertTrue("wf_upgrade_err", match toWorkerResponse(upgResp) { Err(WorkerUnsupportedBody(_)) -> true, _ -> false });
+
+    // Lossless wire JSON: multi-value Set-Cookie pairs, 204 null body, binary Base64 ingress, unsupported BodyFile error
+    let wire = handleFetch(router, "GET", "/worker/ping", "?a=1", "[]", "");
     assertTrue("wf_wire_status", strContains(wire, "\"status\":200"));
-    assertTrue("wf_wire_body", strContains(wire, "pong:a=1:ok"))
+    assertTrue("wf_wire_body", strContains(wire, "pong:a=1"));
+
+    let wireCookies = handleFetch(router, "GET", "/worker/cookies", "", "[]", "");
+    assertTrue("wf_cookie_1", strContains(wireCookies, "[\"set-cookie\",\"a=1; Path=/\"]"));
+    assertTrue("wf_cookie_2", strContains(wireCookies, "[\"set-cookie\",\"b=2; HttpOnly\"]"));
+
+    let wire204 = handleFetch(router, "GET", "/worker/empty204", "", "[]", "");
+    assertTrue("wf_204_null_enc", strContains(wire204, "\"bodyEncoding\":\"null\""));
+    assertTrue("wf_204_null_body", strContains(wire204, "\"body\":null"));
+
+    // Base64 "QQBC" == [65, 0, 66] (3 bytes including embedded NUL)
+    let wireBin = handleFetchBinary(router, "POST", "/worker/bin", "", "[]", "QQBC");
+    assertTrue("wf_bin_len3", strContains(wireBin, "binlen=3"));
+
+    // BodyFile on handleFetch returns explicit unsupported_body error
+    let wireFile = handleFetch(router, "GET", "/worker/file", "", "[]", "");
+    assertTrue("wf_wire_file_err", strContains(wireFile, "\"error\":\"unsupported_body\""));
+
+    // Pull-based stream registration
+    let wireStream = handleFetch(router, "GET", "/worker/stream", "", "[]", "");
+    assertTrue("wf_stream_enc", strContains(wireStream, "\"bodyEncoding\":\"stream\""));
+    assertTrue("wf_stream_id", strContains(wireStream, "\"streamId\":"));
+    // Cancel an unused/unknown id is a safe no-op
+    workerStreamCancel(999999);
+    let donePull = workerStreamPull(999999);
+    assertTrue("wf_stream_unknown_done", strContains(donePull, "\"done\":true"))
 }
 
 pub def main(): Void = {

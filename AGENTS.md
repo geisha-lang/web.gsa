@@ -27,9 +27,10 @@ Official Geisha Web backend framework (`web` v0.1).
 
 ```sh
 geisha fmt --check
+geisha fmt --check examples/worker/src/main.gsa
 geisha check
 geisha verify
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test --release
-(cd examples/worker && geisha build --target js && geisha build --target wasm-gc)
+(cd examples/worker && geisha build --target js && node test_fetch.mjs js && geisha build --target wasm-gc && node test_fetch.mjs wasm-gc)
 ```

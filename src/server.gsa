@@ -5,55 +5,63 @@
 ///   or any custom `ByteStream`, including `net.tls.TlsStream`).
 /// - Dedicated bounded I/O connection worker pool built on `std.actor` (dedicated OS threads) +
 ///   bounded `Chan TcpStream` + `maxConns` admission limit, completely isolated from `std.task`'s
-///   fixed `numCpu()` compute pool so slow/long-lived HTTP/SSE/WebSocket connections never starve
-///   CPU tasks.
-/// - Full `sys.net` socket lifecycle tuning (`tcpSetReadTimeout`, `tcpSetWriteTimeout`,
-///   `tcpSetNoDelay`, `tcpShutdown`) and graceful shutdown via `ShutdownHandle`.
-/// - HTTP/1.1 Keep-Alive, Chunked request & response framing, SSE streaming (`BodyStream`),
-///   zero-copy `sys.fs.withMmap` static file serving (`ETag` / `304` / `Range` / Z3-verified
-///   `web.path.resolveStaticPath`), and RFC 6455 WebSocket upgrade reusing `net.ws.wsAcceptKey`
-///   and `net.ws.WsConn`.
+///   fixed `numCpu()` compute pool.
+/// - Raw byte-level header validation (rejecting NUL/control bytes before String conversion),
+///   binary-safe body storage with 64-bit overflow-checked accumulation, `Expect: 100-continue`,
+///   strict chunk trailer validation, HTTP/1.0 close-delimited streaming, and unified outermost
+///   response validation + `HEAD`/`204`/`205`/`304` body suppression.
+/// - Graceful shutdown with active connection registry (`stopServerGraceful` returns `ShutdownClean`
+///   or `ShutdownTimedOut` on deadline while proactively closing stalled sockets).
+/// - Zero-copy `sys.fs.withMmap` static file serving with POSIX `realpath` symlink root containment,
+///   single-mmap atomic length verification, strong `ETag` + `If-Range` + weak-list `If-None-Match`
+///   `304` + `Range` `206` (ignoring unknown range units), and named `filepath` extraction.
+/// - RFC 6455 server-role WebSocket handshake & fragmented frame reassembly (reusing
+///   `net.ws.wsAcceptKey` and `net.ws.wsSend*`).
 
 use std.actor.{Actor, actorSpawn, actorSend, actorStop}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
-use std.list.{listRev}
-use std.str.{intToStr, i64ToStr, parseInt64, strContains, strEndsWith}
+use std.list.{listLen, listRev}
+use std.str.{intToStr, i64ToStr, parseInt64, strEndsWith, strStartsWith}
 use std.sync.{
     AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd,
-    Chan, chanNew, chanSend, chanRecv, chanClose,
+    MVar, mvarNew, mvarTake, mvarPut,
+    Chan, chanNew, chanSend, chanRecv, chanTryRecv, chanClose,
 }
-use sys.ffi.{offset64}
+use sys.ffi.{dlSymDefault, offset64, withStr, withStack, ptrToStrOpt}
 use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, withMmap}
 use sys.net.{
-    TcpListener, TcpStream, ShutdownWrite,
+    TcpListener, TcpStream, ShutdownWrite, ShutdownBoth,
     tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpClose, tcpCloseListener,
     tcpSetReadTimeout, tcpSetWriteTimeout, tcpSetNoDelay, tcpShutdown,
 }
 use sys.time.{monotonicMs, sleepMs}
-use net.stream.{ByteStream, streamReadPtr, streamWritePtr, streamWrite, streamClose}
+use crypto.{Bytes as CryptoBytes, MkBytes as CryptoMkBytes, base64DecodeBytes}
+use net.stream.{ByteStream, streamReadPtr, streamReadExactPtr, streamWritePtr, streamWrite}
 use net.ws.{
-    WsConn, WsMessage, WsText, WsPing, WsPong, WsClose,
-    wsAcceptKey, wsRecv, wsSendText, wsSendPing, wsSendPong, wsSendClose, wsClose,
+    WsConn,
+    wsAcceptKey,
+    wsSendText, wsSendPing, wsSendPong, wsSendClose,
 }
 use web.core.{
     Method, Get, Head,
     Headers, Request, RequestParts, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
     WsFrame, WsFrameText, WsFramePing, WsFramePong, WsFrameClose, UpgradeConn,
-    ApiError, BadRequest, NotFound,
+    ApiError, BadRequest, Forbidden, NotFound,
     Service, call, IntoResponse, intoResponse,
     Route, get,
-    methodFromString, reasonPhrase,
-    headersEmpty, headersAppend, headersGet, headersHas, headersRemove, headersSet, headersToList,
-    requestNew, requestWithBytes,
-    responseEmpty, responseText, responseSetHeader,
+    methodFromString, reasonPhrase, isBodylessStatus, finalizeResponseForMethod,
+    headersEmpty, headersAppend, headersGet, headersGetAll, headersHas, headersRemove, headersSet, headersToList,
+    requestWithVersion,
+    responseEmpty, responseText,
     immBytesToString,
 }
-use web.path.{resolveStaticPath}
+use web.path.{resolveStaticPath, trimTrailingSlashes}
 use web.proto.{
     ProtoError, ParsedRequestLine, RawHeader, BodyFraming,
     FramingEmpty, FramingContentLength, FramingChunked,
-    asciiLower, trimOws, findHeaderEnd, findCrlf, parseRequestHead, parseChunkSizeLine,
+    asciiLower, trimOws, isValidToken, isValidHeaderValue,
+    parseHeaderLine, parseRequestHead, parseChunkSizeLine,
 }
 
 // ============================================================================
@@ -94,6 +102,64 @@ pub def serverConfig(host: String, port: Int): ServerConfig = ServerConfig {
     shutdownGraceMs: 5000,
 }
 
+/// Outcome of bounded graceful shutdown (`stopServerGraceful`).
+pub data ShutdownStatus : Eq {
+    ShutdownClean,
+    ShutdownTimedOut { remainingConns: Int },
+}
+
+data ActiveConn {
+    ActiveConn {
+        id: Int,
+        stream: TcpStream,
+        closed: AtomicInt,
+    }
+}
+
+def closeActiveConnOnce(ac: ActiveConn, forceBoth: Bool): Void =
+    if (atomicAdd(ac.closed, 1) == 0) {
+        let _ = tcpShutdown(ac.stream, if (forceBoth) ShutdownBoth else ShutdownWrite);
+        tcpClose(ac.stream)
+    } else ()
+
+def registerActiveConn(reg: MVar (List ActiveConn), ac: ActiveConn): Void = {
+    let cur = mvarTake(reg);
+    mvarPut(reg, Cons(ac, cur))
+}
+
+def unregisterActiveConn(reg: MVar (List ActiveConn), connId: Int): Void = {
+    let cur = mvarTake(reg);
+    let kept: Cell (List ActiveConn) = cell Nil;
+    let it = cell cur;
+    while (match @it { Nil -> false, Cons(_, _) -> true }) {
+        match @it {
+            Nil -> (),
+            Cons(ac, rest) -> {
+                it <- rest;
+                if (ac.id != connId) {
+                    kept <- Cons(ac, @kept)
+                } else ()
+            },
+        }
+    };
+    mvarPut(reg, listRev(@kept))
+}
+
+def forceCloseAllActiveConns(reg: MVar (List ActiveConn)): Void = {
+    let snapshot = mvarTake(reg);
+    mvarPut(reg, snapshot);
+    let it = cell snapshot;
+    while (match @it { Nil -> false, Cons(_, _) -> true }) {
+        match @it {
+            Nil -> (),
+            Cons(ac, rest) -> {
+                it <- rest;
+                closeActiveConnOnce(ac, true)
+            },
+        }
+    }
+}
+
 /// Thread-safe, `Send`-safe graceful shutdown handle for a running server.
 pub data ShutdownHandle {
     ShutdownHandle {
@@ -116,7 +182,6 @@ pub def triggerShutdown(handle: ShutdownHandle): Void = {
     let prev = atomicAdd(handle.stopped, 1);
     if (prev == 0) {
         closeListenerOnce(handle.listenerClosed, handle.listener);
-        // Self-dial loopback wakeup in case the OS keeps accept() blocked briefly.
         let wakeHost = if (handle.host == "0.0.0.0" || handle.host == "") "127.0.0.1" else handle.host;
         match tcpConnect(wakeHost, handle.port) {
             Ok(s) -> tcpClose(s),
@@ -134,7 +199,10 @@ pub data RunningServer {
     RunningServer {
         port: Int,
         shutdown: ShutdownHandle,
-        doneChan: Chan Bool,
+        shutdownGraceMs: Int,
+        activeConns: AtomicInt,
+        activeReg: MVar (List ActiveConn),
+        doneChan: Chan ShutdownStatus,
         acceptActor: Actor Void,
     }
 }
@@ -142,16 +210,46 @@ pub data RunningServer {
 /// Return the bound TCP port of a `RunningServer` (useful when binding `port = 0`).
 pub def runningServerPort(srv: RunningServer): Int = srv.port
 
-/// Initiate graceful shutdown and wait until all active connections and I/O workers drain.
-pub def stopServer(srv: RunningServer): Void = {
+/// Initiate graceful shutdown and wait up to `shutdownGraceMs` for active connections to finish.
+///
+/// When the grace deadline expires, proactively shuts down and closes all registered active
+/// sockets to wake blocked I/O, and returns `ShutdownTimedOut { remainingConns }` on time
+/// rather than hanging indefinitely if a user handler is stuck in uninterruptible compute.
+pub def stopServerGraceful(srv: RunningServer): ShutdownStatus = {
     triggerShutdown(srv.shutdown);
-    let _ = chanRecv(srv.doneChan);
-    actorStop(srv.acceptActor)
+    let grace = if (srv.shutdownGraceMs > 0) srv.shutdownGraceMs else 1000;
+    let deadline = monotonicMs() + intToI64(grace) + intToI64(150);
+    let result: Cell (Option ShutdownStatus) = cell None;
+    while (match @result { None -> true, Some(_) -> false } && monotonicMs() < deadline) {
+        match chanTryRecv(srv.doneChan) {
+            Some(st) -> result <- Some(st),
+            None -> sleepMs(5),
+        }
+    };
+    match @result {
+        Some(st) -> {
+            actorStop(srv.acceptActor);
+            st
+        },
+        None -> {
+            forceCloseAllActiveConns(srv.activeReg);
+            let rem = atomicLoad(srv.activeConns);
+            ShutdownTimedOut { remainingConns: if (rem > 0) rem else 1 }
+        },
+    }
+}
+
+/// Initiate bounded graceful shutdown (convenience wrapper over `stopServerGraceful`).
+pub def stopServer(srv: RunningServer): Void = {
+    let _ = stopServerGraceful(srv);
+    ()
 }
 
 // ============================================================================
-// 2. Binary-Safe Buffered ByteStream Reader
+// 2. Binary-Safe Buffered ByteStream Reader (64-bit Overflow-Safe Capacity)
 // ============================================================================
+
+def maxSafeAllocBytes64(): Int64 = 268435456i64 // 256 MiB safe upper bound per single buffer
 
 data BufReader {
     BufReader {
@@ -185,29 +283,39 @@ def bufReaderCompact(r: BufReader): Void = {
     } else ()
 }
 
-def bufReaderEnsureCap(r: BufReader, extra: Int): Void = {
+def bufReaderEnsureCap(r: BufReader, extra: Int): Result Void String = {
     let arr = @(r.buf);
     let cap = arrayLen(arr);
     let t = @(r.tail);
-    if (t + extra <= cap) {
-        ()
+    let neededTail64 = intToI64(t) + intToI64(extra);
+    if (neededTail64 <= intToI64(cap)) {
+        Ok(())
     } else {
         bufReaderCompact(r);
         let avail = @(r.tail);
-        if (avail + extra <= cap) {
-            ()
+        let need64 = intToI64(avail) + intToI64(extra);
+        if (need64 <= intToI64(cap)) {
+            Ok(())
+        } else if (need64 > maxSafeAllocBytes64()) {
+            Err("buffer capacity exceeds 256 MiB limit")
         } else {
-            let newCap = cell cap;
-            while (@newCap < avail + extra) {
-                newCap <- @newCap * 2
+            let newCap64 = cell intToI64(cap);
+            while (@newCap64 < need64) {
+                let doubled = @newCap64 * intToI64(2);
+                if (doubled > maxSafeAllocBytes64()) {
+                    newCap64 <- maxSafeAllocBytes64()
+                } else {
+                    newCap64 <- doubled
+                }
             };
-            let nextArr = arrayNew(@newCap, 0);
+            let nextArr = arrayNew(i64ToInt(@newCap64), 0);
             let i = cell 0;
             while (@i < avail) {
                 arraySet(nextArr, @i, arrayGet(arr, @i));
                 i <- @i + 1
             };
-            r.buf <- nextArr
+            r.buf <- nextArr;
+            Ok(())
         }
     }
 }
@@ -220,7 +328,7 @@ def bufReaderFill(stream, r: BufReader, chunkSize: Int): (ByteStream s) => (s, B
             if (n <= 0) {
                 Ok(0)
             } else {
-                bufReaderEnsureCap(r, n);
+                let _ = bufReaderEnsureCap(r, n)?;
                 let arr = @(r.buf);
                 let base = @(r.tail);
                 let i = cell 0;
@@ -234,18 +342,38 @@ def bufReaderFill(stream, r: BufReader, chunkSize: Int): (ByteStream s) => (s, B
     }
 }
 
-def bufReaderPeekString(r: BufReader, maxLen: Int): String = {
+/// Validate raw header bytes `[head, head + len)` BEFORE converting to `String`:
+/// rejects NUL (`0x00`) and all disallowed ASCII control bytes (`< 32` except HTAB/LF/CR, and `127`).
+def bufReaderValidateAndDecodeHead(r: BufReader, len: Int): Result String ProtoError = {
     let h = @(r.head);
     let avail = bufReaderAvailable(r);
-    let take = if (maxLen < avail) maxLen else avail;
-    let arr = @(r.buf);
-    let out = bufNew();
-    let i = cell 0;
-    while (@i < take) {
-        bufPushByte(out, arrayGet(arr, h + @i) & 255);
-        i <- @i + 1
-    };
-    bufToString(out)
+    if (len < 0 || len > avail) {
+        Err(ProtoError { status: 400, message: "invalid header slice bounds" })
+    } else {
+        let arr = @(r.buf);
+        let out = bufNew();
+        let i = cell 0;
+        let bad = cell false;
+        while (@i < len && !@bad) {
+            let b = arrayGet(arr, h + @i) & 255;
+            if (b == 0 || (b < 32 && b != 9 && b != 10 && b != 13) || b == 127) {
+                bad <- true
+            } else {
+                bufPushByte(out, b);
+                i <- @i + 1
+            }
+        };
+        if (@bad) {
+            Err(ProtoError { status: 400, message: "invalid NUL or control byte in HTTP header block" })
+        } else {
+            let s = bufToString(out);
+            if (strLen(s) != len) {
+                Err(ProtoError { status: 400, message: "header byte length mismatch after decode" })
+            } else {
+                Ok(s)
+            }
+        }
+    }
 }
 
 def bufReaderConsume(r: BufReader, count: Int): Void = {
@@ -256,19 +384,6 @@ def bufReaderConsume(r: BufReader, count: Int): Void = {
     } else {
         r.head <- nextH
     }
-}
-
-def bufReaderTakeBytes(r: BufReader, count: Int): ImmArray Int = {
-    let arr = @(r.buf);
-    let h = @(r.head);
-    let out = arrayNew(count, 0);
-    let i = cell 0;
-    while (@i < count) {
-        arraySet(out, @i, arrayGet(arr, h + @i) & 255);
-        i <- @i + 1
-    };
-    bufReaderConsume(r, count);
-    arrayFreeze(out)
 }
 
 def bufReaderFindHeaderEnd(r: BufReader): Int = {
@@ -319,7 +434,7 @@ def bufReaderFindCrlf(r: BufReader): Int = {
 }
 
 // ============================================================================
-// 3. HTTP/1.1 Request Reading (Headers, Fixed Length, Chunked)
+// 3. HTTP/1.x Request Reading (Raw Byte Head Validation, Fixed Length, Chunked)
 // ============================================================================
 
 data HeadReadOutcome {
@@ -342,12 +457,17 @@ def readRequestHeadBlock(
                 out <- HeadError(ProtoError { status: 431, message: "request headers exceed maxHeaderBytes" });
                 done <- true
             } else {
-                let rawHead = bufReaderPeekString(reader, endOff - 4);
-                // Double check via verified findHeaderEnd on exact slice boundary
-                let _ = findHeaderEnd(rawHead + "\r\n\r\n");
-                bufReaderConsume(reader, endOff);
-                out <- HeadReady(rawHead);
-                done <- true
+                match bufReaderValidateAndDecodeHead(reader, endOff - 4) {
+                    Err(pe) -> {
+                        out <- HeadError(pe);
+                        done <- true
+                    },
+                    Ok(rawHead) -> {
+                        bufReaderConsume(reader, endOff);
+                        out <- HeadReady(rawHead);
+                        done <- true
+                    },
+                }
             }
         } else if (bufReaderAvailable(reader) > maxHeaderBytes) {
             out <- HeadError(ProtoError { status: 431, message: "request headers exceed maxHeaderBytes" });
@@ -424,10 +544,17 @@ def readCrlfLine(
                 out <- Err(ProtoError { status: 400, message: "chunk line exceeds maximum length" });
                 done <- true
             } else {
-                let line = bufReaderPeekString(reader, cr);
-                bufReaderConsume(reader, cr + 2);
-                out <- Ok(line);
-                done <- true
+                match bufReaderValidateAndDecodeHead(reader, cr) {
+                    Err(pe) -> {
+                        out <- Err(pe);
+                        done <- true
+                    },
+                    Ok(line) -> {
+                        bufReaderConsume(reader, cr + 2);
+                        out <- Ok(line);
+                        done <- true
+                    },
+                }
             }
         } else if (bufReaderAvailable(reader) > maxLineBytes) {
             out <- Err(ProtoError { status: 400, message: "chunk line exceeds maximum length" });
@@ -454,25 +581,26 @@ def readChunkedBodyBytes(
     reader: BufReader,
     maxBodyBytes: Int64,
 ): (ByteStream s) => (s, BufReader, Int64) -> Result(ImmArray Int) ProtoError = {
-    let cap = cell 1024;
+    let hardCap64 = if (maxBodyBytes >= intToI64(0) && maxBodyBytes < maxSafeAllocBytes64()) {
+        maxBodyBytes
+    } else {
+        maxSafeAllocBytes64()
+    };
+    let cap64 = cell 1024i64;
     let acc = cell arrayNew(1024, 0);
-    let total = cell 0;
+    let total64 = cell intToI64(0);
     let finished = cell false;
     let err: Cell (Option ProtoError) = cell None;
     while (!@finished && match @err { None -> true, Some(_) -> false }) {
-        let budget = if (maxBodyBytes < intToI64(0)) {
-            intToI64(-1)
-        } else {
-            let rem = maxBodyBytes - intToI64(@total);
-            if (rem < intToI64(0)) intToI64(0) else rem
-        };
+        let rem64 = hardCap64 - @total64;
+        let budget = if (rem64 < intToI64(0)) intToI64(0) else rem64;
         match readCrlfLine(stream, reader, 1024) {
             Err(e) -> err <- Some(e),
             Ok(sizeLine) -> match parseChunkSizeLine(sizeLine, budget) {
                 Err(e) -> err <- Some(e),
                 Ok(sz64) ->
                     if (sz64 == intToI64(0)) {
-                        // Drain optional trailer headers until terminating empty CRLF line.
+                        // RFC 9112 §7.1.2: validate every non-empty trailer line with parseHeaderLine
                         let trailerDone = cell false;
                         let trailerCount = cell 0;
                         while (!@trailerDone && match @err { None -> true, Some(_) -> false }) {
@@ -484,52 +612,57 @@ def readChunkedBodyBytes(
                                     } else if (@trailerCount >= 64) {
                                         err <- Some(ProtoError { status: 431, message: "too many chunk trailers" })
                                     } else {
-                                        trailerCount <- @trailerCount + 1
+                                        match parseHeaderLine(tLine) {
+                                            Err(pe) -> err <- Some(pe),
+                                            Ok(_) -> trailerCount <- @trailerCount + 1,
+                                        }
                                     },
                             }
                         };
                         finished <- true
-                    } else if (sz64 > 2147483647i64) {
-                        err <- Some(ProtoError { status: 413, message: "chunk size exceeds 32-bit buffer limit" })
+                    } else if (@total64 > hardCap64 - sz64) {
+                        err <- Some(ProtoError { status: 413, message: "chunked request payload exceeds limit" })
                     } else {
                         let sz = i64ToInt(sz64);
                         match readExactBodyBytes(stream, reader, sz) {
                             Err(e) -> err <- Some(e),
-                            Ok(chunk) -> {
-                                // Require trailing \r\n after each chunk payload
-                                match readExactBodyBytes(stream, reader, 2) {
-                                    Err(e) -> err <- Some(e),
-                                    Ok(crlf) ->
-                                        if (immArrayGet(crlf, 0) != 13 || immArrayGet(crlf, 1) != 10) {
-                                            err <- Some(ProtoError { status: 400, message: "missing CRLF after chunk data" })
-                                        } else {
-                                            let needCap = @total + sz;
-                                            if (needCap > @cap) {
-                                                let nc = cell @ cap;
-                                                while (@nc < needCap) {
-                                                    nc <- @nc * 2
-                                                };
-                                                let nextArr = arrayNew(@nc, 0);
-                                                let oldArr = @acc;
-                                                let curLen = @total;
-                                                let k = cell 0;
-                                                while (@k < curLen) {
-                                                    arraySet(nextArr, @k, arrayGet(oldArr, @k));
-                                                    k <- @k + 1
-                                                };
-                                                acc <- nextArr;
-                                                cap <- @nc
-                                            } else ();
-                                            let dst = @acc;
-                                            let base = @total;
-                                            let j = cell 0;
-                                            while (@j < sz) {
-                                                arraySet(dst, base + @j, immArrayGet(chunk, @j));
-                                                j <- @j + 1
+                            Ok(chunk) -> match readExactBodyBytes(stream, reader, 2) {
+                                Err(e) -> err <- Some(e),
+                                Ok(crlf) ->
+                                    if (immArrayGet(crlf, 0) != 13 || immArrayGet(crlf, 1) != 10) {
+                                        err <- Some(ProtoError { status: 400, message: "missing CRLF after chunk data" })
+                                    } else {
+                                        let needCap64 = @total64 + sz64;
+                                        if (needCap64 > @cap64) {
+                                            let nc64 = cell @ cap64;
+                                            while (@nc64 < needCap64) {
+                                                let doubled = @nc64 * intToI64(2);
+                                                if (doubled > hardCap64) {
+                                                    nc64 <- hardCap64
+                                                } else {
+                                                    nc64 <- doubled
+                                                }
                                             };
-                                            total <- base + sz
-                                        },
-                                }
+                                            let nextArr = arrayNew(i64ToInt(@nc64), 0);
+                                            let oldArr = @acc;
+                                            let curLen = i64ToInt(@total64);
+                                            let k = cell 0;
+                                            while (@k < curLen) {
+                                                arraySet(nextArr, @k, arrayGet(oldArr, @k));
+                                                k <- @k + 1
+                                            };
+                                            acc <- nextArr;
+                                            cap64 <- @nc64
+                                        } else ();
+                                        let dst = @acc;
+                                        let base = i64ToInt(@total64);
+                                        let j = cell 0;
+                                        while (@j < sz) {
+                                            arraySet(dst, base + @j, immArrayGet(chunk, @j));
+                                            j <- @j + 1
+                                        };
+                                        total64 <- needCap64
+                                    },
                             },
                         }
                     },
@@ -539,7 +672,7 @@ def readChunkedBodyBytes(
     match @err {
         Some(e) -> Err(e),
         None -> {
-            let finalLen = @total;
+            let finalLen = i64ToInt(@total64);
             let src = @acc;
             let exact = arrayNew(finalLen, 0);
             let i = cell 0;
@@ -553,7 +686,274 @@ def readChunkedBodyBytes(
 }
 
 // ============================================================================
-// 4. HTTP/1.1 Response Writing (Binary-Safe, Chunked/SSE, Zero-Copy Mmap, WS)
+// 4. RFC 6455 Server-Role WebSocket Frame Reader (Masking + Fragmentation)
+// ============================================================================
+
+def wsMaxMessageBytes(): Int = 4194304 // 4 MiB max assembled WS message
+
+def wsDecodeHeader2(b0: Int, b1: Int): (Int, Bool, Int) =
+    (b0 & 15, (b1 & 128) != 0, b1 & 127)
+
+def wsDecodeExtendedLen16(b0: Int, b1: Int): Int =
+    ((b0 & 255) << 8) | (b1 & 255)
+
+def wsDecodeExtendedLen64(
+    b0: Int, b1: Int, b2: Int, b3: Int,
+    b4: Int, b5: Int, b6: Int, b7: Int,
+): Int =
+    // RFC 6455 §5.2: MSB must be 0; also bound to signed 31-bit Int range.
+    if (b0 != 0 || b1 != 0 || b2 != 0 || b3 != 0 || (b4 & 128) != 0) {
+        -1
+    } else {
+        ((b4 & 127) << 24) | ((b5 & 255) << 16) | ((b6 & 255) << 8) | (b7 & 255)
+    }
+
+/// Persistent per-connection fragmentation state (100% `Send` via `MVar`) so interleaved
+/// Ping/Pong control frames (RFC 6455 §5.4) can be delivered to the handler without losing
+/// in-progress fragments.
+data WsFragState {
+    WsFragState {
+        active: Bool,
+        opcode: Int,
+        chunksRev: List String,
+        totalBytes: Int,
+    }
+}
+
+def wsRecvStateNew(): MVar WsFragState =
+    mvarNew(WsFragState {
+        active: false,
+        opcode: 0,
+        chunksRev: Nil,
+        totalBytes: 0,
+    })
+
+def wsJoinChunksRev(chunksRev: List String): String = {
+    let out = bufNew();
+    let cur = cell listRev(chunksRev);
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(part, rest) -> {
+                bufPushStr(out, part);
+                cur <- rest
+            },
+        }
+    };
+    bufToString(out)
+}
+
+def wsReadSingleFrame(
+    stream,
+    maxPayload: Int,
+): (ByteStream s) => (s, Int) -> Result(Bool, Int, ImmArray Int)(Int, String) = {
+    let hdr = ptrAllocBytes(2);
+    match streamReadExactPtr(stream, hdr, 2) {
+        Err(e) -> Err((1006, e)),
+        Ok(_) -> {
+            let b0 = ptrByteAt(hdr, 0) & 255;
+            let b1 = ptrByteAt(hdr, 1) & 255;
+            let fin = (b0 & 128) != 0;
+            let rsv = b0 & 112;
+            let (opcode, masked, len7) = wsDecodeHeader2(b0, b1);
+            if (rsv != 0) {
+                Err((1002, "non-zero WebSocket RSV bits without negotiated extension"))
+            } else if (!masked) {
+                // RFC 6455 §5.1: server MUST close connection upon receiving an unmasked client frame
+                Err((1002, "unmasked WebSocket frame from client"))
+            } else {
+                let lenRes: Result Int (Int, String) = if (len7 < 126) {
+                    Ok(len7)
+                } else if (len7 == 126) {
+                    let ext2 = ptrAllocBytes(2);
+                    match streamReadExactPtr(stream, ext2, 2) {
+                        Err(e) -> Err((1006, e)),
+                        Ok(_) -> Ok(wsDecodeExtendedLen16(ptrByteAt(ext2, 0) & 255, ptrByteAt(ext2, 1) & 255)),
+                    }
+                } else {
+                    let ext8 = ptrAllocBytes(8);
+                    match streamReadExactPtr(stream, ext8, 8) {
+                        Err(e) -> Err((1006, e)),
+                        Ok(_) -> {
+                            let l64 = wsDecodeExtendedLen64(
+                                ptrByteAt(ext8, 0) & 255,
+                                ptrByteAt(ext8, 1) & 255,
+                                ptrByteAt(ext8, 2) & 255,
+                                ptrByteAt(ext8, 3) & 255,
+                                ptrByteAt(ext8, 4) & 255,
+                                ptrByteAt(ext8, 5) & 255,
+                                ptrByteAt(ext8, 6) & 255,
+                                ptrByteAt(ext8, 7) & 255,
+                            );
+                            if (l64 < 0) Err((1009, "WebSocket 64-bit frame length out of range"))
+                            else Ok(l64)
+                        },
+                    }
+                };
+                match lenRes {
+                    Err(e) -> Err(e),
+                    Ok(payloadLen) ->
+                        if (opcode >= 8 && (!fin || payloadLen > 125)) {
+                            Err((1002, "invalid fragmented or oversized WebSocket control frame"))
+                        } else if (payloadLen > maxPayload) {
+                            Err((1009, "WebSocket frame exceeds maximum message size"))
+                        } else {
+                            let maskPtr = ptrAllocBytes(4);
+                            match streamReadExactPtr(stream, maskPtr, 4) {
+                                Err(e) -> Err((1006, e)),
+                                Ok(_) -> {
+                                    let m0 = ptrByteAt(maskPtr, 0) & 255;
+                                    let m1 = ptrByteAt(maskPtr, 1) & 255;
+                                    let m2 = ptrByteAt(maskPtr, 2) & 255;
+                                    let m3 = ptrByteAt(maskPtr, 3) & 255;
+                                    let arr = arrayNew(payloadLen, 0);
+                                    if (payloadLen > 0) {
+                                        let payPtr = ptrAllocBytes(payloadLen);
+                                        match streamReadExactPtr(stream, payPtr, payloadLen) {
+                                            Err(e) -> Err((1006, e)),
+                                            Ok(_) -> {
+                                                let i = cell 0;
+                                                while (@i < payloadLen) {
+                                                    let idx = @i;
+                                                    let mk = if ((idx & 3) == 0) m0
+                                                        else if ((idx & 3) == 1) m1
+                                                        else if ((idx & 3) == 2) m2
+                                                        else m3;
+                                                    arraySet(arr, idx, (ptrByteAt(payPtr, idx) & 255) ^ mk);
+                                                    i <- idx + 1
+                                                };
+                                                Ok((fin, opcode, arrayFreeze(arr)))
+                                            },
+                                        }
+                                    } else {
+                                        Ok((fin, opcode, arrayFreeze(arr)))
+                                    }
+                                },
+                            }
+                        },
+                }
+            }
+        },
+    }
+}
+
+def wsServerRecvMessage(
+    stream,
+    wsConn: WsConn s,
+    stVar: MVar WsFragState,
+): (ByteStream s) => (s, WsConn s, MVar WsFragState) -> Result WsFrame String = {
+    let maxMsg = wsMaxMessageBytes();
+    let done = cell false;
+    let out: Cell (Result WsFrame String) = cell Err("WebSocket closed");
+    while (!@done) {
+        match wsReadSingleFrame(stream, maxMsg) {
+            Err((closeCode, msg)) -> {
+                if (closeCode != 1006) {
+                    let _ = wsSendClose(wsConn, closeCode, msg);
+                    ()
+                } else ();
+                out <- Err(msg);
+                done <- true
+            },
+            Ok((fin, opcode, payload)) -> {
+                let plen = immArrayLen(payload);
+                if (opcode == 8) {
+                    // Close frame
+                    if (plen == 1) {
+                        let _ = wsSendClose(wsConn, 1002, "invalid close payload length 1");
+                        out <- Err("invalid WebSocket close frame length 1");
+                        done <- true
+                    } else if (plen >= 2) {
+                        let code = ((immArrayGet(payload, 0) & 255) << 8) | (immArrayGet(payload, 1) & 255);
+                        let reasonBuf = bufNew();
+                        let j = cell 2;
+                        while (@j < plen) {
+                            bufPushByte(reasonBuf, immArrayGet(payload, @j) & 255);
+                            j <- @j + 1
+                        };
+                        out <- Ok(WsFrameClose(code, bufToString(reasonBuf)));
+                        done <- true
+                    } else {
+                        out <- Ok(WsFrameClose(1000, ""));
+                        done <- true
+                    }
+                } else if (opcode == 9) {
+                    // Control frames may be interleaved inside fragmented data messages (RFC 6455 §5.4)
+                    out <- Ok(WsFramePing(immBytesToString(payload)));
+                    done <- true
+                } else if (opcode == 10) {
+                    out <- Ok(WsFramePong(immBytesToString(payload)));
+                    done <- true
+                } else if (opcode == 1 || opcode == 2) {
+                    let st = mvarTake(stVar);
+                    if (st.active) {
+                        mvarPut(stVar, st);
+                        let _ = wsSendClose(wsConn, 1002, "new data frame before fragmented message completed");
+                        out <- Err("unexpected WebSocket data frame during fragmentation");
+                        done <- true
+                    } else if (fin) {
+                        mvarPut(stVar, st);
+                        out <- Ok(WsFrameText(immBytesToString(payload)));
+                        done <- true
+                    } else {
+                        mvarPut(stVar, WsFragState {
+                            active: true,
+                            opcode: opcode,
+                            chunksRev: Cons(immBytesToString(payload), Nil),
+                            totalBytes: plen,
+                        })
+                    }
+                } else if (opcode == 0) {
+                    let st = mvarTake(stVar);
+                    if (!st.active) {
+                        mvarPut(stVar, st);
+                        let _ = wsSendClose(wsConn, 1002, "unexpected continuation frame");
+                        out <- Err("unexpected WebSocket continuation frame");
+                        done <- true
+                    } else if (st.totalBytes + plen > maxMsg) {
+                        mvarPut(stVar, WsFragState {
+                            active: false,
+                            opcode: 0,
+                            chunksRev: Nil,
+                            totalBytes: 0,
+                        });
+                        let _ = wsSendClose(wsConn, 1009, "reassembled message too large");
+                        out <- Err("reassembled WebSocket message exceeds limit");
+                        done <- true
+                    } else {
+                        let nextChunks = Cons(immBytesToString(payload), st.chunksRev);
+                        if (fin) {
+                            let fullMsg = wsJoinChunksRev(nextChunks);
+                            mvarPut(stVar, WsFragState {
+                                active: false,
+                                opcode: 0,
+                                chunksRev: Nil,
+                                totalBytes: 0,
+                            });
+                            out <- Ok(WsFrameText(fullMsg));
+                            done <- true
+                        } else {
+                            mvarPut(stVar, WsFragState {
+                                active: true,
+                                opcode: st.opcode,
+                                chunksRev: nextChunks,
+                                totalBytes: st.totalBytes + plen,
+                            })
+                        }
+                    }
+                } else {
+                    let _ = wsSendClose(wsConn, 1002, "unsupported WebSocket opcode");
+                    out <- Err("unsupported WebSocket opcode");
+                    done <- true
+                }
+            },
+        }
+    };
+    @out
+}
+
+// ============================================================================
+// 5. HTTP/1.x Response Writing (Validated Headers, Single Framing, Atomic Mmap, WS)
 // ============================================================================
 
 def intToHexLower(n: Int): String =
@@ -581,6 +981,23 @@ def intToHexLower(n: Int): String =
         };
         bufToString(out)
     }
+
+def validateOutgoingHeaders(hdrs: Headers): Bool = {
+    let cur = cell headersToList(hdrs);
+    let ok = cell true;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && @ok) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                if (!isValidToken(k) || !isValidHeaderValue(v)) {
+                    ok <- false
+                } else ()
+            },
+        }
+    };
+    @ok
+}
 
 def writeImmBytesChunked(stream, bs: ImmArray Int): (ByteStream s) => (s, ImmArray Int) -> Result Void String = {
     let total = immArrayLen(bs);
@@ -636,38 +1053,79 @@ def formatResponseHead(status: Int, headers: Headers): String = {
     bufToString(out)
 }
 
-def writeMmapFile(
+/// Atomically open `path` via `withMmap`, verify the real mapped length against the requested
+/// `(offset, length)` BEFORE writing any HTTP status line, then write headers + exact mapped bytes.
+def writeFileResponseAtomic(
     stream,
+    resp: Response,
     path: String,
     offset: Int64,
     length: Int64,
-): (ByteStream s) => (s, String, Int64, Int64) -> Result Void String = {
-    let res = withMmap(path, (mm: Mmap) -> {
-        let fileLen = mm.len;
-        let start = if (offset < intToI64(0)) intToI64(0)
-            else if (offset > fileLen) fileLen
-            else offset;
-        let maxAvail = fileLen - start;
-        let sendLen = if (length < intToI64(0) || length > maxAvail) maxAvail else length;
-        let sent = cell intToI64(0);
-        let err: Cell (Option String) = cell None;
-        while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
-            let rem = sendLen - @sent;
-            let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
-            let p = offset64(mm.ptr, start + @sent);
-            match streamWritePtr(stream, p, step) {
-                Ok(_) -> sent <- @sent + intToI64(step),
-                Err(e) -> err <- Some(e),
+    wantKeepAlive: Bool,
+): (ByteStream s) => (s, Response, String, Int64, Int64, Bool) -> Result Bool String = {
+    let cleanHdrs = headersRemove(resp.headers, "transfer-encoding");
+    if (length == intToI64(0) && offset == intToI64(0)) {
+        // Fast path for empty 0-byte files (mmap on 0-length files may fail on some OSes)
+        let h0 = headersSet(cleanHdrs, "content-length", "0");
+        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+        Ok(wantKeepAlive)
+    } else {
+        let mmapRes = withMmap(path, (mm: Mmap) -> {
+            let fileLen = mm.len;
+            let exactRequired = resp.status == 206 || offset > intToI64(0);
+            if (offset < intToI64(0) || offset > fileLen) {
+                Err("file range offset out of bounds after mmap")
+            } else {
+                let avail = fileLen - offset;
+                if (exactRequired && length >= intToI64(0) && length > avail) {
+                    // File shrank between stat and mmap: fail BEFORE writing HTTP status line!
+                    Err("file truncated before response transmission")
+                } else {
+                    let sendLen = if (length < intToI64(0) || !exactRequired) {
+                        if (length >= intToI64(0) && length <= avail) length else avail
+                    } else {
+                        length
+                    };
+                    let h0 = headersSet(cleanHdrs, "content-length", i64ToStr(sendLen));
+                    let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+                    let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+                    let sent = cell intToI64(0);
+                    let err: Cell (Option String) = cell None;
+                    while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
+                        let rem = sendLen - @sent;
+                        let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
+                        let p = offset64(mm.ptr, offset + @sent);
+                        match streamWritePtr(stream, p, step) {
+                            Ok(_) -> sent <- @sent + intToI64(step),
+                            Err(e) -> err <- Some(e),
+                        }
+                    };
+                    match @err {
+                        Some(e) -> Err(e),
+                        None -> Ok(wantKeepAlive),
+                    }
+                }
             }
-        };
-        match @err {
-            Some(e) -> Err(e),
-            None -> Ok(()),
+        });
+        match mmapRes {
+            Ok(Ok(ka)) -> Ok(ka),
+            Ok(Err(_)) -> {
+                // File shrank before head was written: send clean 500 and close
+                let errResp = responseText(500, "static file changed during read");
+                let h0 = headersSet(errResp.headers, "content-length", "31");
+                let h1 = headersSet(h0, "connection", "close");
+                let _ = streamWrite(stream, formatResponseHead(500, h1) + "static file changed during read")?;
+                Ok(false)
+            },
+            Err(_) -> {
+                let errResp = responseText(500, "failed to map static file");
+                let h0 = headersSet(errResp.headers, "content-length", "25");
+                let h1 = headersSet(h0, "connection", "close");
+                let _ = streamWrite(stream, formatResponseHead(500, h1) + "failed to map static file")?;
+                Ok(false)
+            },
         }
-    });
-    match res {
-        Err(e) -> Err(e),
-        Ok(inner) -> inner,
     }
 }
 
@@ -678,24 +1136,20 @@ def runWsUpgrade(
     protocol: Option String,
     onUpgrade: (UpgradeConn) -> Void,
 ): (ByteStream s, Send s) => (s, Response, String, Option String, (UpgradeConn) -> Void) -> Result Void String = {
-    let h0 = headersSet(resp.headers, "upgrade", "websocket");
-    let h1 = headersSet(h0, "connection", "Upgrade");
-    let h2 = headersSet(h1, "sec-websocket-accept", acceptKey);
-    let h3 = match protocol {
-        Some(p) -> headersSet(h2, "sec-websocket-protocol", p),
-        None -> h2,
+    let h0 = headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding");
+    let h1 = headersSet(h0, "upgrade", "websocket");
+    let h2 = headersSet(h1, "connection", "Upgrade");
+    let h3 = headersSet(h2, "sec-websocket-accept", acceptKey);
+    let h4 = match protocol {
+        Some(p) -> headersSet(h3, "sec-websocket-protocol", p),
+        None -> h3,
     };
-    let head = formatResponseHead(101, h3);
+    let head = formatResponseHead(101, h4);
     let _ = streamWrite(stream, head)?;
     let wsConn = WsConn(stream);
+    let wsState = wsRecvStateNew();
     let uconn = UpgradeConn {
-        recv: () -> match wsRecv(wsConn) {
-            Ok(WsText(s)) -> Ok(WsFrameText(s)),
-            Ok(WsPing(s)) -> Ok(WsFramePing(s)),
-            Ok(WsPong(s)) -> Ok(WsFramePong(s)),
-            Ok(WsClose(code, reason)) -> Ok(WsFrameClose(code, reason)),
-            Err(e) -> Err(e),
-        },
+        recv: () -> wsServerRecvMessage(stream, wsConn, wsState),
         sendText: txt -> wsSendText(wsConn, txt),
         sendPing: p -> wsSendPing(wsConn, p),
         sendPong: p -> wsSendPong(wsConn, p),
@@ -707,99 +1161,139 @@ def runWsUpgrade(
     Ok(())
 }
 
-/// Write a `Response` onto a generic `ByteStream`, returning `Ok(keepAlive)` indicating
-/// whether the connection may be reused for subsequent HTTP/1.1 requests.
+/// Outermost HTTP/1.x response serializer:
+/// - Validates all outgoing header names & values before writing any byte
+/// - Applies `finalizeResponseForMethod` (suppresses bodies for HEAD and 204/205/304/1xx)
+/// - Enforces single consistent framing (no conflicting Content-Length + Transfer-Encoding)
+/// - Uses close-delimited streaming (not chunked) for HTTP/1.0 clients
 def writeResponse(
     stream,
-    resp: Response,
+    reqMethod: Method,
+    versionMinor: Int,
+    rawResp: Response,
     wantKeepAlive: Bool,
-): (ByteStream s, Send s) => (s, Response, Bool) -> Result Bool String = match resp.body {
-    BodyUpgrade { acceptKey, protocol, onUpgrade } -> {
-        let _ = runWsUpgrade(stream, resp, acceptKey, protocol, onUpgrade)?;
-        Ok(false)
-    },
-    BodyStream { nextChunk } -> {
-        let h0 = headersRemove(resp.headers, "content-length");
-        let h1 = headersSet(h0, "transfer-encoding", "chunked");
-        let h2 = headersSet(h1, "connection", if (wantKeepAlive) "keep-alive" else "close");
-        let _ = streamWrite(stream, formatResponseHead(resp.status, h2))?;
-        let writeErr: Cell (Option String) = cell None;
-        let done = cell false;
-        while (!@done && match @writeErr { None -> true, Some(_) -> false }) {
-            match nextChunk() {
-                None -> done <- true,
-                Some(chunk) -> {
-                    let n = strLen(chunk);
-                    if (n > 0) {
-                        let frame = intToHexLower(n) + "\r\n" + chunk + "\r\n";
-                        match streamWrite(stream, frame) {
-                            Ok(_) -> (),
-                            Err(e) -> writeErr <- Some(e),
+): (ByteStream s, Send s) => (s, Method, Int, Response, Bool) -> Result Bool String = {
+    if (!validateOutgoingHeaders(rawResp.headers)) {
+        let msg = "invalid outgoing response header";
+        let h0 = headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8");
+        let h1 = headersSet(h0, "content-length", intToStr(strLen(msg)));
+        let h2 = headersSet(h1, "connection", "close");
+        let _ = streamWrite(stream, formatResponseHead(500, h2))?;
+        if (reqMethod != Head) {
+            let _ = streamWrite(stream, msg)?;
+            Ok(false)
+        } else {
+            Ok(false)
+        }
+    } else {
+        let resp = finalizeResponseForMethod(reqMethod, rawResp);
+        match resp.body {
+            BodyUpgrade { acceptKey, protocol, onUpgrade } -> {
+                if (resp.status != 101) {
+                    let msg = "BodyUpgrade requires 101 Switching Protocols";
+                    let h0 = headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8");
+                    let h1 = headersSet(h0, "content-length", intToStr(strLen(msg)));
+                    let h2 = headersSet(h1, "connection", "close");
+                    let _ = streamWrite(stream, formatResponseHead(500, h2) + msg)?;
+                    Ok(false)
+                } else {
+                    let _ = runWsUpgrade(stream, resp, acceptKey, protocol, onUpgrade)?;
+                    Ok(false)
+                }
+            },
+            BodyStream { nextChunk } -> {
+                let h0 = headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding");
+                if (versionMinor == 1) {
+                    let h1 = headersSet(h0, "transfer-encoding", "chunked");
+                    let h2 = headersSet(h1, "connection", if (wantKeepAlive) "keep-alive" else "close");
+                    let _ = streamWrite(stream, formatResponseHead(resp.status, h2))?;
+                    let writeErr: Cell (Option String) = cell None;
+                    let done = cell false;
+                    while (!@done && match @writeErr { None -> true, Some(_) -> false }) {
+                        match nextChunk() {
+                            None -> done <- true,
+                            Some(chunk) -> {
+                                let n = strLen(chunk);
+                                if (n > 0) {
+                                    let frame = intToHexLower(n) + "\r\n" + chunk + "\r\n";
+                                    match streamWrite(stream, frame) {
+                                        Ok(_) -> (),
+                                        Err(e) -> writeErr <- Some(e),
+                                    }
+                                } else ()
+                            },
                         }
-                    } else ()
-                },
-            }
-        };
-        match @writeErr {
-            Some(e) -> Err(e),
-            None -> {
-                let _ = streamWrite(stream, "0\r\n\r\n")?;
+                    };
+                    match @writeErr {
+                        Some(e) -> Err(e),
+                        None -> {
+                            let _ = streamWrite(stream, "0\r\n\r\n")?;
+                            Ok(wantKeepAlive)
+                        },
+                    }
+                } else {
+                    // RFC 9112 §6.1: HTTP/1.0 MUST NOT receive Transfer-Encoding: chunked; use close-delimited stream.
+                    let h1 = headersSet(h0, "connection", "close");
+                    let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+                    let writeErr: Cell (Option String) = cell None;
+                    let done = cell false;
+                    while (!@done && match @writeErr { None -> true, Some(_) -> false }) {
+                        match nextChunk() {
+                            None -> done <- true,
+                            Some(chunk) ->
+                                if (strLen(chunk) > 0) {
+                                    match streamWrite(stream, chunk) {
+                                        Ok(_) -> (),
+                                        Err(e) -> writeErr <- Some(e),
+                                    }
+                                } else (),
+                        }
+                    };
+                    match @writeErr {
+                        Some(e) -> Err(e),
+                        None -> Ok(false),
+                    }
+                }
+            },
+            BodyEmpty -> {
+                let hClean = headersRemove(resp.headers, "transfer-encoding");
+                let h0 = if (isBodylessStatus(resp.status)) {
+                    headersRemove(hClean, "content-length")
+                } else if (reqMethod == Head) {
+                    hClean
+                } else {
+                    headersSet(hClean, "content-length", "0")
+                };
+                let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+                let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
                 Ok(wantKeepAlive)
             },
+            BodyText(txt) -> {
+                let h0 = headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", intToStr(strLen(txt)));
+                let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+                let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+                if (strLen(txt) > 0) {
+                    let _ = streamWrite(stream, txt)?;
+                    Ok(wantKeepAlive)
+                } else {
+                    Ok(wantKeepAlive)
+                }
+            },
+            BodyBytes(bs) -> {
+                let h0 = headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", intToStr(immArrayLen(bs)));
+                let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
+                let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
+                let _ = writeImmBytesChunked(stream, bs)?;
+                Ok(wantKeepAlive)
+            },
+            BodyFile { path, offset, length } ->
+                writeFileResponseAtomic(stream, resp, path, offset, length, wantKeepAlive),
         }
-    },
-    BodyEmpty -> {
-        let noBodyStatus = resp.status == 204 || resp.status == 304 || (resp.status >= 100 && resp.status < 200);
-        let h0 = if (!noBodyStatus && !headersHas(resp.headers, "content-length")) {
-            headersSet(resp.headers, "content-length", "0")
-        } else {
-            resp.headers
-        };
-        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
-        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
-        Ok(wantKeepAlive)
-    },
-    BodyText(txt) -> {
-        let h0 = headersSet(resp.headers, "content-length", intToStr(strLen(txt)));
-        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
-        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
-        if (strLen(txt) > 0) {
-            let _ = streamWrite(stream, txt)?;
-            Ok(wantKeepAlive)
-        } else {
-            Ok(wantKeepAlive)
-        }
-    },
-    BodyBytes(bs) -> {
-        let h0 = headersSet(resp.headers, "content-length", intToStr(immArrayLen(bs)));
-        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
-        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
-        let _ = writeImmBytesChunked(stream, bs)?;
-        Ok(wantKeepAlive)
-    },
-    BodyFile { path, offset, length } -> {
-        let actualLen = if (length >= intToI64(0)) {
-            length
-        } else {
-            match fileSize(path) {
-                Some(sz) -> if (sz > offset) sz - offset else intToI64(0),
-                None -> intToI64(0),
-            }
-        };
-        let h0 = headersSet(resp.headers, "content-length", i64ToStr(actualLen));
-        let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
-        let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
-        if (actualLen > intToI64(0)) {
-            let _ = writeMmapFile(stream, path, offset, actualLen)?;
-            Ok(wantKeepAlive)
-        } else {
-            Ok(wantKeepAlive)
-        }
-    },
+    }
 }
 
 // ============================================================================
-// 5. Generic `ByteStream` HTTP/1.1 Connection Loop
+// 6. Generic `ByteStream` HTTP/1.x Connection Loop
 // ============================================================================
 
 def rawHeadersToHeaders(raws: List RawHeader): Headers = {
@@ -817,33 +1311,108 @@ def rawHeadersToHeaders(raws: List RawHeader): Headers = {
     @h
 }
 
-def respHeadersOf(r: Response): Headers = r.headers
-
-def shouldKeepAlive(versionMinor: Int, reqHeaders: Headers, respHeaders: Headers, stopping: Bool): Bool =
-    if (stopping) {
-        false
-    } else {
-        let respClose = match headersGet(respHeaders, "connection") {
-            Some(v) -> strContains(asciiLower(v), "close"),
-            None -> false,
-        };
-        if (respClose) {
-            false
-        } else if (versionMinor == 1) {
-            match headersGet(reqHeaders, "connection") {
-                Some(v) -> !strContains(asciiLower(v), "close"),
-                None -> true,
-            }
-        } else {
-            match headersGet(reqHeaders, "connection") {
-                Some(v) -> strContains(asciiLower(v), "keep-alive"),
-                None -> false,
-            }
+/// Exact case-insensitive comma-separated token matcher across ALL values of header `name`.
+def headerHasToken(hdrs: Headers, name: String, targetLower: String): Bool = {
+    let lines = headersGetAll(hdrs, name);
+    let cur = cell lines;
+    let found = cell false;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && !@found) {
+        match @cur {
+            Nil -> (),
+            Cons(line, rest) -> {
+                cur <- rest;
+                let n = strLen(line);
+                let i = cell 0;
+                while (@i < n && !@found) {
+                    let start = @i;
+                    let comma = cell start;
+                    while (@comma < n && strByteAt(line, @comma) != 44) {
+                        comma <- @comma + 1
+                    };
+                    let endIdx = @comma;
+                    let tok = asciiLower(trimOws(strSlice(line, start, endIdx)));
+                    if (tok == targetLower) {
+                        found <- true
+                    } else ();
+                    i <- if (endIdx < n) endIdx + 1 else n
+                }
+            },
         }
+    };
+    @found
+}
+
+/// Evaluate RFC 9110 §10.1.1 `Expect` header(s).
+/// Returns: `0` = no Expect, `1` = `100-continue` requested, `-1` = unsupported expectation (`417`).
+def checkExpectHeader(hdrs: Headers): Int = {
+    let lines = headersGetAll(hdrs, "expect");
+    let cur = cell lines;
+    let has100 = cell false;
+    let invalid = cell false;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && !@invalid) {
+        match @cur {
+            Nil -> (),
+            Cons(line, rest) -> {
+                cur <- rest;
+                let n = strLen(line);
+                let i = cell 0;
+                while (@i < n && !@invalid) {
+                    let start = @i;
+                    let comma = cell start;
+                    while (@comma < n && strByteAt(line, @comma) != 44) {
+                        comma <- @comma + 1
+                    };
+                    let endIdx = @comma;
+                    let tok = asciiLower(trimOws(strSlice(line, start, endIdx)));
+                    if (strLen(tok) == 0) {
+                        ()
+                    } else if (tok == "100-continue") {
+                        has100 <- true
+                    } else {
+                        invalid <- true
+                    };
+                    i <- if (endIdx < n) endIdx + 1 else n
+                }
+            },
+        }
+    };
+    if (@invalid) -1
+    else if (@has100) 1
+    else 0
+}
+
+def shouldKeepAlive(
+    versionMinor: Int,
+    reqHeaders: Headers,
+    respHeaders: Headers,
+    stopping: Bool,
+    isLastReq: Bool,
+): Bool =
+    if (stopping || isLastReq) {
+        false
+    } else if (headerHasToken(respHeaders, "connection", "close")) {
+        false
+    } else if (versionMinor == 1) {
+        !headerHasToken(reqHeaders, "connection", "close")
+    } else {
+        headerHasToken(reqHeaders, "connection", "keep-alive")
     }
 
 def protoErrorResponse(err: ProtoError): Response =
     responseText(err.status, err.message)
+
+def bytesContainNul(bs: ImmArray Int): Bool = {
+    let n = immArrayLen(bs);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !@found) {
+        if ((immArrayGet(bs, @i) & 255) == 0) {
+            found <- true
+        } else ();
+        i <- @i + 1
+    };
+    @found
+}
 
 def serveStreamLoop(
     stream,
@@ -864,80 +1433,115 @@ def serveStreamLoop(
         match readRequestHeadBlock(stream, reader, cfg.maxHeaderBytes) {
             HeadEof -> alive <- false,
             HeadError(pe) -> {
-                let _ = writeResponse(stream, protoErrorResponse(pe), false);
+                let _ = writeResponse(stream, Get, 1, protoErrorResponse(pe), false);
                 alive <- false
             },
             HeadReady(headBlock) -> {
                 setReadTimeout(cfg.readTimeoutMs);
                 match parseRequestHead(headBlock, cfg.maxHeaderCount, cfg.maxBodyBytes) {
                     Err(pe) -> {
-                        let _ = writeResponse(stream, protoErrorResponse(pe), false);
+                        let _ = writeResponse(stream, Get, 1, protoErrorResponse(pe), false);
                         alive <- false
                     },
                     Ok((reqLine, rawHdrs, framing)) -> {
+                        let method = methodFromString(reqLine.method);
                         let hdrs = rawHeadersToHeaders(rawHdrs);
-                        // RFC 9112 §3.2: HTTP/1.1 requests MUST include a Host header.
-                        if (reqLine.versionMinor == 1 && !headersHas(hdrs, "host")) {
+                        let expectState = checkExpectHeader(hdrs);
+                        if (expectState < 0) {
                             let _ = writeResponse(
                                 stream,
-                                responseText(400, "missing required Host header"),
+                                method,
+                                reqLine.versionMinor,
+                                responseText(417, "Expectation Failed"),
                                 false,
                             );
                             alive <- false
                         } else {
-                            let bodyRes: Result (Option (ImmArray Int)) ProtoError = match framing {
-                                FramingEmpty -> Ok(None),
-                                FramingContentLength(cl64) ->
-                                    if (cl64 > 2147483647i64) {
-                                        Err(ProtoError { status: 413, message: "body exceeds 32-bit buffer limit" })
-                                    } else {
-                                        match readExactBodyBytes(stream, reader, i64ToInt(cl64)) {
-                                            Ok(bs) -> Ok(Some(bs)),
-                                            Err(e) -> Err(e),
+                            // Send 100 Continue before blocking to read request body (RFC 9110 §10.1.1)
+                            let expectOk = if (
+                                expectState == 1
+                                && reqLine.versionMinor == 1
+                                && match framing { FramingEmpty -> false, _ -> true }
+                            ) {
+                                match streamWrite(stream, "HTTP/1.1 100 Continue\r\n\r\n") {
+                                    Ok(_) -> true,
+                                    Err(_) -> false,
+                                }
+                            } else {
+                                true
+                            };
+                            if (!expectOk) {
+                                alive <- false
+                            } else {
+                                let bodyRes: Result (Option (ImmArray Int)) ProtoError = match framing {
+                                    FramingEmpty -> Ok(None),
+                                    FramingContentLength(cl64) ->
+                                        if (cl64 > maxSafeAllocBytes64()) {
+                                            Err(ProtoError { status: 413, message: "body exceeds maximum buffer limit" })
+                                        } else {
+                                            match readExactBodyBytes(stream, reader, i64ToInt(cl64)) {
+                                                Ok(bs) -> Ok(Some(bs)),
+                                                Err(e) -> Err(e),
+                                            }
+                                        },
+                                    FramingChunked -> match readChunkedBodyBytes(stream, reader, cfg.maxBodyBytes) {
+                                        Ok(bs) -> Ok(Some(bs)),
+                                        Err(e) -> Err(e),
+                                    },
+                                };
+                                match bodyRes {
+                                    Err(pe) -> {
+                                        let _ = writeResponse(
+                                            stream,
+                                            method,
+                                            reqLine.versionMinor,
+                                            protoErrorResponse(pe),
+                                            false,
+                                        );
+                                        alive <- false
+                                    },
+                                    Ok(bodyOpt) -> {
+                                        let req = match bodyOpt {
+                                            None -> requestWithVersion(
+                                                method,
+                                                reqLine.path,
+                                                reqLine.query,
+                                                hdrs,
+                                                "",
+                                                None,
+                                                reqLine.versionMinor,
+                                            ),
+                                            Some(bs) -> {
+                                                let txtBody = if (bytesContainNul(bs)) "" else immBytesToString(bs);
+                                                requestWithVersion(
+                                                    method,
+                                                    reqLine.path,
+                                                    reqLine.query,
+                                                    hdrs,
+                                                    txtBody,
+                                                    Some(bs),
+                                                    reqLine.versionMinor,
+                                                )
+                                            },
+                                        };
+                                        let resp = dispatch(req);
+                                        let isLastReq = @reqCount + 1 >= cfg.maxRequestsPerConn;
+                                        let keepAlive = shouldKeepAlive(
+                                            reqLine.versionMinor,
+                                            hdrs,
+                                            resp.headers,
+                                            isStopping(),
+                                            isLastReq,
+                                        );
+                                        match writeResponse(stream, method, reqLine.versionMinor, resp, keepAlive) {
+                                            Ok(stillAlive) -> {
+                                                reqCount <- @reqCount + 1;
+                                                alive <- stillAlive
+                                            },
+                                            Err(_) -> alive <- false,
                                         }
                                     },
-                                FramingChunked -> match readChunkedBodyBytes(stream, reader, cfg.maxBodyBytes) {
-                                    Ok(bs) -> Ok(Some(bs)),
-                                    Err(e) -> Err(e),
-                                },
-                            };
-                            match bodyRes {
-                                Err(pe) -> {
-                                    let _ = writeResponse(stream, protoErrorResponse(pe), false);
-                                    alive <- false
-                                },
-                                Ok(bodyOpt) -> {
-                                    let method = methodFromString(reqLine.method);
-                                    let req = match bodyOpt {
-                                        None -> requestNew(method, reqLine.path, reqLine.query, hdrs, ""),
-                                        Some(bs) -> Request {
-                                            parts: RequestParts {
-                                                method: method,
-                                                path: reqLine.path,
-                                                rawQuery: reqLine.query,
-                                                headers: hdrs,
-                                                pathParams: Nil,
-                                                extensions: Nil,
-                                            },
-                                            body: immBytesToString(bs),
-                                            bodyBytes: Some(bs),
-                                        },
-                                    };
-                                    let resp = dispatch(req);
-                                    let keepAlive = shouldKeepAlive(
-                                        reqLine.versionMinor,
-                                        hdrs,
-                                        respHeadersOf(resp),
-                                        isStopping(),
-                                    );
-                                    match writeResponse(stream, resp, keepAlive) {
-                                        Ok(stillAlive) -> {
-                                            reqCount <- @reqCount + 1;
-                                            alive <- stillAlive
-                                        },
-                                        Err(_) -> alive <- false,
-                                    }
-                                },
+                                }
                             }
                         }
                     },
@@ -947,10 +1551,7 @@ def serveStreamLoop(
     }
 }
 
-/// Serve HTTP/1.1 requests over any `ByteStream` (plain `TcpStream`, `TlsStream`, or custom stream).
-///
-/// The `setReadTimeout` callback lets TCP callers switch `SO_RCVTIMEO` between `keepAliveTimeoutMs`
-/// and `readTimeoutMs` between requests while keeping the protocol loop generic over `ByteStream`.
+/// Serve HTTP/1.x requests over any `ByteStream` (plain `TcpStream`, `TlsStream`, or custom stream).
 pub def (ByteStream s, Send s, Service svc Request Response) => serveStreamWithHooks(
     stream: s,
     svc: svc,
@@ -968,14 +1569,15 @@ pub def (ByteStream s, Send s, Service svc Request Response) => serveStream(
 ): Void =
     serveStreamLoop(stream, req -> call(svc, req), cfg, () -> false, _ -> ())
 
-/// Handle one accepted `TcpStream` with `sys.net` socket options (`TCP_NODELAY`,
-/// read/write timeouts, and `tcpShutdown(..., ShutdownWrite)` before close).
 def handleTcpConnection(
-    stream: TcpStream,
+    ac: ActiveConn,
+    activeReg: MVar (List ActiveConn),
     dispatch: (Request) -> Response,
     cfg: ServerConfig,
     stoppedFlag: AtomicInt,
 ): Void = {
+    let stream = ac.stream;
+    registerActiveConn(activeReg, ac);
     let _ = tcpSetNoDelay(stream, true);
     let _ = tcpSetWriteTimeout(stream, cfg.writeTimeoutMs);
     let _ = tcpSetReadTimeout(stream, cfg.readTimeoutMs);
@@ -989,17 +1591,18 @@ def handleTcpConnection(
             ()
         },
     );
-    let _ = tcpShutdown(stream, ShutdownWrite);
-    tcpClose(stream)
+    unregisterActiveConn(activeReg, ac.id);
+    closeActiveConnOnce(ac, false)
 }
 
 // ============================================================================
-// 6. Dedicated Bounded I/O Worker Pool (`std.actor`) & TCP Server Entrypoints
+// 7. Dedicated Bounded I/O Worker Pool (`std.actor`) & TCP Server Entrypoints
 // ============================================================================
 
 def spawnIoWorkers(
     workerCount: Int,
-    connChan: Chan TcpStream,
+    connChan: Chan ActiveConn,
+    activeReg: MVar (List ActiveConn),
     dispatch: (Request) -> Response,
     cfg: ServerConfig,
     stoppedFlag: AtomicInt,
@@ -1015,8 +1618,8 @@ def spawnIoWorkers(
             while (@running) {
                 match chanRecv(connChan) {
                     None -> running <- false,
-                    Some(stream) -> {
-                        handleTcpConnection(stream, dispatch, cfg, stoppedFlag);
+                    Some(ac) -> {
+                        handleTcpConnection(ac, activeReg, dispatch, cfg, stoppedFlag);
                         let _ = atomicAdd(activeConns, -1);
                         ()
                     },
@@ -1050,17 +1653,19 @@ def runAcceptLoop(
     cfg: ServerConfig,
     stoppedFlag: AtomicInt,
     listenerClosed: AtomicInt,
-): Void = {
+    activeConns: AtomicInt,
+    activeReg: MVar (List ActiveConn),
+): ShutdownStatus = {
     let maxC = if (cfg.maxConns > 0) cfg.maxConns else 1;
     let wCount = if (cfg.ioWorkers > 0) {
         if (cfg.ioWorkers > maxC) maxC else cfg.ioWorkers
     } else {
         1
     };
-    let connChan: Chan TcpStream = chanNew(maxC);
-    let activeConns = atomicNew(0);
+    let connChan: Chan ActiveConn = chanNew(maxC);
     let workerDone: Chan Bool = chanNew(wCount);
-    let workers = spawnIoWorkers(wCount, connChan, dispatch, cfg, stoppedFlag, activeConns, workerDone);
+    let nextConnId = atomicNew(1);
+    let workers = spawnIoWorkers(wCount, connChan, activeReg, dispatch, cfg, stoppedFlag, activeConns, workerDone);
 
     while (atomicLoad(stoppedFlag) == 0) {
         match tcpAccept(listener) {
@@ -1075,35 +1680,58 @@ def runAcceptLoop(
                         let _ = tcpSetWriteTimeout(stream, 1000);
                         let _ = writeResponse(
                             stream,
+                            Get,
+                            1,
                             responseText(503, "server busy: maxConns exceeded"),
                             false,
                         );
                         let _ = tcpShutdown(stream, ShutdownWrite);
                         tcpClose(stream)
                     } else {
-                        let sent = chanSend(connChan, stream);
+                        let cid = atomicAdd(nextConnId, 1);
+                        let ac = ActiveConn { id: cid, stream: stream, closed: atomicNew(0) };
+                        let sent = chanSend(connChan, ac);
                         if (!sent) {
                             let _ = atomicAdd(activeConns, -1);
-                            tcpClose(stream)
+                            closeActiveConnOnce(ac, false)
                         } else ()
                     }
                 },
         }
     };
 
-    // Graceful shutdown: stop accepting, close work queue, drain active workers within grace window.
+    // Bounded graceful shutdown: stop accepting, close work queue, drain within shutdownGraceMs.
     chanClose(connChan);
-    let deadline = monotonicMs() + intToI64(if (cfg.shutdownGraceMs > 0) cfg.shutdownGraceMs else 1000);
+    closeListenerOnce(listenerClosed, listener);
+    let graceMs = if (cfg.shutdownGraceMs > 0) cfg.shutdownGraceMs else 1000;
+    let deadline = monotonicMs() + intToI64(graceMs);
     while (atomicLoad(activeConns) > 0 && monotonicMs() < deadline) {
-        sleepMs(10)
+        sleepMs(5)
     };
+    if (atomicLoad(activeConns) > 0) {
+        // Proactively shut down & close all stalled active connections to wake blocked socket I/O
+        forceCloseAllActiveConns(activeReg);
+        let wakeDeadline = monotonicMs() + intToI64(50);
+        while (atomicLoad(activeConns) > 0 && monotonicMs() < wakeDeadline) {
+            sleepMs(5)
+        }
+    } else ();
+
     let drained = cell 0;
-    while (@drained < wCount) {
-        let _ = chanRecv(workerDone);
-        drained <- @drained + 1
+    let drainDeadline = monotonicMs() + intToI64(50);
+    while (@drained < wCount && monotonicMs() < drainDeadline) {
+        match chanTryRecv(workerDone) {
+            Some(_) -> drained <- @drained + 1,
+            None -> sleepMs(2),
+        }
     };
-    stopActors(workers);
-    closeListenerOnce(listenerClosed, listener)
+    if (@drained == wCount && atomicLoad(activeConns) == 0) {
+        stopActors(workers);
+        ShutdownClean
+    } else {
+        let rem = atomicLoad(activeConns);
+        ShutdownTimedOut { remainingConns: if (rem > 0) rem else (wCount - @drained) }
+    }
 }
 
 /// Bind `cfg.host:cfg.port` and run the server in a dedicated background accept Actor thread,
@@ -1116,6 +1744,8 @@ pub def (Service svc Request Response, Send svc) => startServer(
     let boundPort = tcpLocalPort(listener);
     let stoppedFlag = atomicNew(0);
     let listenerClosed = atomicNew(0);
+    let activeConns = atomicNew(0);
+    let activeReg: MVar (List ActiveConn) = mvarNew(Nil);
     let shutdownHandle = ShutdownHandle {
         stopped: stoppedFlag,
         listenerClosed: listenerClosed,
@@ -1123,16 +1753,27 @@ pub def (Service svc Request Response, Send svc) => startServer(
         port: boundPort,
         listener: listener,
     };
-    let doneChan: Chan Bool = chanNew(1);
+    let doneChan: Chan ShutdownStatus = chanNew(1);
     let acceptActor: Actor Void = actorSpawn(() -> ());
     actorSend(acceptActor, _ -> {
-        runAcceptLoop(listener, req -> call(svc, req), cfg, stoppedFlag, listenerClosed);
-        let _ = chanSend(doneChan, true);
+        let status = runAcceptLoop(
+            listener,
+            req -> call(svc, req),
+            cfg,
+            stoppedFlag,
+            listenerClosed,
+            activeConns,
+            activeReg,
+        );
+        let _ = chanSend(doneChan, status);
         ()
     });
     Ok(RunningServer {
         port: boundPort,
         shutdown: shutdownHandle,
+        shutdownGraceMs: cfg.shutdownGraceMs,
+        activeConns: activeConns,
+        activeReg: activeReg,
         doneChan: doneChan,
         acceptActor: acceptActor,
     })
@@ -1146,13 +1787,44 @@ pub def (Service svc Request Response, Send svc) => serve(
     let listener = tcpListen(cfg.host, cfg.port)?;
     let stoppedFlag = atomicNew(0);
     let listenerClosed = atomicNew(0);
-    runAcceptLoop(listener, req -> call(svc, req), cfg, stoppedFlag, listenerClosed);
+    let activeConns = atomicNew(0);
+    let activeReg: MVar (List ActiveConn) = mvarNew(Nil);
+    let _ = runAcceptLoop(
+        listener,
+        req -> call(svc, req),
+        cfg,
+        stoppedFlag,
+        listenerClosed,
+        activeConns,
+        activeReg,
+    );
     Ok(())
 }
 
 // ============================================================================
-// 7. Static File Serving (`withMmap` + ETag / 304 / Range + Verified Path Guard)
+// 8. Static File Serving (realpath Containment + ETag / If-Range / 304 / Range)
 // ============================================================================
+
+extern ptr def c_realpath(fp: Ptr, path: ScopedPtr, resolved: ScopedPtr): Option Ptr
+
+def resolveRealPath(p: String): Option String =
+    match dlSymDefault("realpath") {
+        None -> Some(p),
+        Some(fp) -> withStr(p, sp -> withStack(4096, outBuf -> match c_realpath(fp, sp, outBuf) {
+            None -> None,
+            Some(resPtr) -> ptrToStrOpt(Some(resPtr)),
+        })),
+    }
+
+def isPathContainedInRoot(rootDir: String, candidatePath: String): Bool =
+    match (resolveRealPath(rootDir), resolveRealPath(candidatePath)) {
+        (Some(realRootRaw), Some(realCand)) -> {
+            let realRoot = if (strLen(realRootRaw) > 0) trimTrailingSlashes(realRootRaw) else realRootRaw;
+            if (realRoot == "/") strStartsWith(realCand, "/")
+            else realCand == realRoot || strStartsWith(realCand, realRoot + "/")
+        },
+        _ -> false,
+    }
 
 /// Infer a canonical MIME `Content-Type` from a file path extension.
 pub def guessMimeType(path: String): String = {
@@ -1170,66 +1842,163 @@ pub def guessMimeType(path: String): String = {
     else "application/octet-stream"
 }
 
-data ByteRange {
-    ByteRange { start: Int64, endInc: Int64 }
+data RangeParseResult {
+    RangeMatched { start: Int64, endInc: Int64 },
+    RangeUnsatisfiable,
+    RangeIgnore,
 }
 
-/// Parse a single RFC 9110 §14.1.2 `Range: bytes=<start>-<end>` header against `totalSize`.
-def parseByteRange(rangeHeader: String, totalSize: Int64): Option ByteRange = {
+/// Parse an RFC 9110 §14.1.2 `Range` header against `totalSize`.
+///
+/// - Unknown range units (anything other than `bytes=`) return `RangeIgnore` (RFC 9110 §14.2:
+///   servers MUST ignore unknown range units and serve the full 200 representation).
+/// - Unsatisfiable `bytes=` ranges return `RangeUnsatisfiable` (`416`).
+def parseByteRange(rangeHeader: String, totalSize: Int64): RangeParseResult = {
     let trimmed = trimOws(rangeHeader);
-    let lower = asciiLower(trimmed);
-    if (totalSize <= intToI64(0) || strLen(lower) <= 6 || strSlice(lower, 0, 6) != "bytes=") {
-        None
+    let nAll = strLen(trimmed);
+    let eq = cellNew(-1);
+    let ei = cell 0;
+    while (@ei < nAll && @eq < 0) {
+        if (strByteAt(trimmed, @ei) == 61) {
+            eq <- @ei
+        } else ();
+        ei <- @ei + 1
+    };
+    if (@eq <= 0) {
+        RangeIgnore
     } else {
-        let spec = trimOws(strSlice(lower, 6, strLen(lower)));
-        let n = strLen(spec);
-        let dash = cellNew(-1);
-        let i = cell 0;
-        while (@i < n && @dash < 0) {
-            if (strByteAt(spec, @i) == 45) {
-                dash <- @i
-            } else ();
-            i <- @i + 1
-        };
-        let d = @dash;
-        if (d < 0) {
-            None
+        let unit = asciiLower(trimOws(strSlice(trimmed, 0, @eq)));
+        if (unit != "bytes") {
+            RangeIgnore
+        } else if (totalSize <= intToI64(0)) {
+            RangeUnsatisfiable
         } else {
-            let startStr = trimOws(strSlice(spec, 0, d));
-            let endStr = trimOws(strSlice(spec, d + 1, n));
-            if (strLen(startStr) == 0) {
-                // Suffix range: bytes=-N
-                match parseInt64(endStr) {
-                    Ok(suffix) if (suffix > intToI64(0)) -> {
-                        let s = if (suffix >= totalSize) intToI64(0) else totalSize - suffix;
-                        Some(ByteRange { start: s, endInc: totalSize - intToI64(1) })
-                    },
-                    _ -> None,
-                }
+            let spec = trimOws(strSlice(trimmed, @eq + 1, nAll));
+            let n = strLen(spec);
+            // Multi-range requests (comma-separated) fall back to full representation for v0.1
+            let comma = cellNew(-1);
+            let ci = cell 0;
+            while (@ci < n && @comma < 0) {
+                if (strByteAt(spec, @ci) == 44) { comma <- @ci } else ();
+                ci <- @ci + 1
+            };
+            if (@comma >= 0) {
+                RangeIgnore
             } else {
-                match parseInt64(startStr) {
-                    Ok(s) if (s >= intToI64(0) && s < totalSize) ->
-                        if (strLen(endStr) == 0) {
-                            Some(ByteRange { start: s, endInc: totalSize - intToI64(1) })
-                        } else {
-                            match parseInt64(endStr) {
-                                Ok(e) if (e >= s) -> {
-                                    let clamped = if (e >= totalSize) totalSize - intToI64(1) else e;
-                                    Some(ByteRange { start: s, endInc: clamped })
+                let dash = cellNew(-1);
+                let i = cell 0;
+                while (@i < n && @dash < 0) {
+                    if (strByteAt(spec, @i) == 45) {
+                        dash <- @i
+                    } else ();
+                    i <- @i + 1
+                };
+                let d = @dash;
+                if (d < 0) {
+                    RangeIgnore
+                } else {
+                    let startStr = trimOws(strSlice(spec, 0, d));
+                    let endStr = trimOws(strSlice(spec, d + 1, n));
+                    if (strLen(startStr) == 0) {
+                        match parseInt64(endStr) {
+                            Ok(suffix) if (suffix > intToI64(0)) -> {
+                                let s = if (suffix >= totalSize) intToI64(0) else totalSize - suffix;
+                                RangeMatched { start: s, endInc: totalSize - intToI64(1) }
+                            },
+                            Ok(_) -> RangeUnsatisfiable,
+                            Err(_) -> RangeIgnore,
+                        }
+                    } else {
+                        match parseInt64(startStr) {
+                            Ok(s) if (s >= intToI64(0) && s < totalSize) ->
+                                if (strLen(endStr) == 0) {
+                                    RangeMatched { start: s, endInc: totalSize - intToI64(1) }
+                                } else {
+                                    match parseInt64(endStr) {
+                                        Ok(e) if (e >= s) -> {
+                                            let clamped = if (e >= totalSize) totalSize - intToI64(1) else e;
+                                            RangeMatched { start: s, endInc: clamped }
+                                        },
+                                        Ok(_) -> RangeUnsatisfiable,
+                                        Err(_) -> RangeIgnore,
+                                    }
                                 },
-                                _ -> None,
-                            }
-                        },
-                    _ -> None,
+                            Ok(_) -> RangeUnsatisfiable,
+                            Err(_) -> RangeIgnore,
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/// Serve a static file strictly inside `rootDir` using the Z3-verified `resolveStaticPath`
-/// traversal guard, `ETag` + `304 Not Modified`, `Range` + `206 Partial Content`, and
-/// zero-copy `BodyFile` (written via `sys.fs.withMmap` in `web.server`).
+def stripWeakPrefix(tag: String): String = {
+    let t = trimOws(tag);
+    if (strStartsWith(t, "W/") || strStartsWith(t, "w/")) strSlice(t, 2, strLen(t))
+    else t
+}
+
+/// RFC 9110 §13.1.2 `If-None-Match` evaluation using weak comparison across all listed entity-tags.
+def ifNoneMatchMatches(hdrs: Headers, currentEtag: String): Bool = {
+    let curOpaque = stripWeakPrefix(currentEtag);
+    let lines = headersGetAll(hdrs, "if-none-match");
+    let curLine = cell lines;
+    let matched = cell false;
+    while (match @curLine { Nil -> false, Cons(_, _) -> true } && !@matched) {
+        match @curLine {
+            Nil -> (),
+            Cons(line, restLines) -> {
+                curLine <- restLines;
+                let n = strLen(line);
+                let i = cell 0;
+                while (@i < n && !@matched) {
+                    let start = @i;
+                    let inQuote = cell false;
+                    let esc = cell false;
+                    let j = cell start;
+                    while (@j < n && (@inQuote || strByteAt(line, @j) != 44)) {
+                        let b = strByteAt(line, @j);
+                        if (@esc) {
+                            esc <- false
+                        } else if (b == 92 && @inQuote) {
+                            esc <- true
+                        } else if (b == 34) {
+                            inQuote <- !@inQuote
+                        } else ();
+                        j <- @j + 1
+                    };
+                    let item = trimOws(strSlice(line, start, @j));
+                    if (item == "*" || (strLen(item) > 0 && stripWeakPrefix(item) == curOpaque)) {
+                        matched <- true
+                    } else ();
+                    i <- if (@j < n) @j + 1 else n
+                }
+            },
+        }
+    };
+    @matched
+}
+
+/// RFC 9110 §13.1.5 `If-Range` evaluation: ONLY a strong ETag matching `currentStrongEtag`
+/// permits honoring `Range`; stale tags, weak tags (`W/...`), or unmatched values return `false`
+/// so the server serves the full `200 OK` representation.
+def ifRangeAllowsPartial(hdrs: Headers, currentStrongEtag: String): Bool =
+    match headersGet(hdrs, "if-range") {
+        None -> true,
+        Some(raw) -> {
+            let val = trimOws(raw);
+            // Must be a strong ETag (starts with '"' and NOT 'W/') and match identically
+            strLen(val) >= 2 && strByteAt(val, 0) == 34 && val == currentStrongEtag
+        },
+    }
+
+/// Serve a static file strictly inside `rootDir` using:
+/// - Z3-verified `resolveStaticPath` lexical traversal guard
+/// - POSIX `realpath` symlink root containment check
+/// - Strong `ETag` + weak-comparison `If-None-Match` (`304`)
+/// - RFC 9110 §13.1.5 `If-Range` check before `Range` (`206` / `416` / ignore unknown unit)
+/// - Zero-copy atomic `BodyFile` (`withMmap` opened before writing HTTP status/length)
 pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String, parts: RequestParts): Response =
     if (strLen(rootDir) == 0) {
         intoResponse(NotFound("empty static root directory"))
@@ -1239,6 +2008,8 @@ pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String
             Ok(fullPath) ->
                 if (!fileExists(fullPath) || isDir(fullPath)) {
                     intoResponse(NotFound("static file not found"))
+                } else if (!isPathContainedInRoot(rootDir, fullPath)) {
+                    intoResponse(Forbidden("static path escapes root directory"))
                 } else {
                     let sz = match fileSize(fullPath) {
                         Some(n) -> n,
@@ -1248,7 +2019,7 @@ pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String
                         Ok(ms) -> ms,
                         Err(_) -> intToI64(0),
                     };
-                    let etag = "W/\"" + i64ToStr(sz) + "-" + i64ToStr(mtime) + "\"";
+                    let etag = "\"" + i64ToStr(sz) + "-" + i64ToStr(mtime) + "\"";
                     let mime = guessMimeType(fullPath);
                     let baseHdrs = headersSet(
                         headersSet(
@@ -1259,15 +2030,17 @@ pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String
                         "content-type",
                         mime,
                     );
-                    let notModified = match headersGet(parts.headers, "if-none-match") {
-                        Some(inm) -> trimOws(inm) == etag || trimOws(inm) == "*",
-                        None -> false,
-                    };
-                    if (notModified) {
+                    if (ifNoneMatchMatches(parts.headers, etag)) {
                         Response {
                             status: 304,
                             headers: baseHdrs,
                             body: BodyEmpty,
+                        }
+                    } else if (!ifRangeAllowsPartial(parts.headers, etag)) {
+                        Response {
+                            status: 200,
+                            headers: headersSet(baseHdrs, "content-length", i64ToStr(sz)),
+                            body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
                         }
                     } else {
                         match headersGet(parts.headers, "range") {
@@ -1277,7 +2050,12 @@ pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String
                                 body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
                             },
                             Some(rangeHdr) -> match parseByteRange(rangeHdr, sz) {
-                                None -> {
+                                RangeIgnore -> Response {
+                                    status: 200,
+                                    headers: headersSet(baseHdrs, "content-length", i64ToStr(sz)),
+                                    body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
+                                },
+                                RangeUnsatisfiable -> {
                                     let h416 = headersSet(
                                         baseHdrs,
                                         "content-range",
@@ -1289,7 +2067,7 @@ pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String
                                         body: BodyEmpty,
                                     }
                                 },
-                                Some(ByteRange { start, endInc }) -> {
+                                RangeMatched { start, endInc } -> {
                                     let partLen = endInc - start + intToI64(1);
                                     let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(sz);
                                     let h206 = headersSet(
@@ -1310,65 +2088,77 @@ pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String
         }
     }
 
-/// Convenience `Route s` mounting a static directory under `prefix` (e.g. `"/static"`).
+def lookupPathParamByName(params: List (String, String), targetName: String): Option String = match params {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == targetName) Some(v) else lookupPathParamByName(rest, targetName),
+}
+
+/// Convenience `Route s` mounting a static directory under `prefix` (e.g. `"/static"` or `"/:tenant/assets"`).
+/// Looks up the `*filepath` parameter by name so parent `:param` scopes work cleanly.
 pub def staticDirRoute(prefix: String, rootDir: String): Route s = {
     let pattern = if (prefix == "" || prefix == "/") "/*filepath" else prefix + "/*filepath";
     get(pattern, (parts: RequestParts) -> {
-        let rawRel = match parts.pathParams {
-            Cons((_, v), _) -> v,
-            Nil -> "",
+        let rawRel = match lookupPathParamByName(parts.pathParams, "filepath") {
+            Some(v) -> v,
+            None -> "",
         };
         serveStaticFile(rootDir, "index.html", rawRel, parts)
     })
 }
 
 // ============================================================================
-// 8. RFC 6455 WebSocket Upgrade Helper (Reusing `net.ws.wsAcceptKey` + `WsConn`)
+// 9. RFC 6455 WebSocket Upgrade Handshake (Strict Validation + `net.ws.wsAcceptKey`)
 // ============================================================================
 
-/// Validate an HTTP/1.1 WebSocket upgrade handshake (`Upgrade: websocket`, `Connection: Upgrade`,
-/// `Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key`) and produce a `101 Switching Protocols`
-/// `BodyUpgrade` response reusing `net.ws.wsAcceptKey` and `net.ws.WsConn`.
+/// Strictly validate an RFC 6455 §4.2.1 WebSocket upgrade handshake:
+/// - `GET` method and `HTTP/1.1` version
+/// - Exact token `"websocket"` in `Upgrade` and `"upgrade"` in `Connection`
+/// - Unique `Sec-WebSocket-Version: 13`
+/// - Unique `Sec-WebSocket-Key` whose Base64 decoding is strictly 16 bytes
+///
+/// Produces a `101 Switching Protocols` `BodyUpgrade` response reusing `net.ws.wsAcceptKey`.
 pub def wsUpgrade(
     parts: RequestParts,
     onUpgrade: (UpgradeConn) -> Void,
-): Result Response ApiError = {
-    let hasUpgradeWs = match headersGet(parts.headers, "upgrade") {
-        Some(v) -> asciiLower(trimOws(v)) == "websocket",
-        None -> false,
-    };
-    let hasConnUpgrade = match headersGet(parts.headers, "connection") {
-        Some(v) -> strContains(asciiLower(v), "upgrade"),
-        None -> false,
-    };
-    let validVer = match headersGet(parts.headers, "sec-websocket-version") {
-        Some(v) -> trimOws(v) == "13",
-        None -> false,
-    };
-    if (!hasUpgradeWs || !hasConnUpgrade) {
-        Err(BadRequest("missing WebSocket Upgrade / Connection headers"))
-    } else if (!validVer) {
-        Err(BadRequest("unsupported Sec-WebSocket-Version (expected 13)"))
+): Result Response ApiError =
+    if (parts.method != Get) {
+        Err(BadRequest("WebSocket upgrade requires GET method"))
+    } else if (parts.httpVersionMinor != 1) {
+        Err(BadRequest("WebSocket upgrade requires HTTP/1.1"))
+    } else if (!headerHasToken(parts.headers, "upgrade", "websocket")) {
+        Err(BadRequest("missing Upgrade: websocket token"))
+    } else if (!headerHasToken(parts.headers, "connection", "upgrade")) {
+        Err(BadRequest("missing Connection: Upgrade token"))
     } else {
-        match headersGet(parts.headers, "sec-websocket-key") {
-            None -> Err(BadRequest("missing Sec-WebSocket-Key header")),
-            Some(clientKey) -> {
-                let k = trimOws(clientKey);
-                if (strLen(k) == 0) {
-                    Err(BadRequest("empty Sec-WebSocket-Key header"))
-                } else {
-                    let accept = wsAcceptKey(k);
-                    Ok(Response {
-                        status: 101,
-                        headers: headersEmpty(),
-                        body: BodyUpgrade {
-                            acceptKey: accept,
-                            protocol: None,
-                            onUpgrade: onUpgrade,
+        let versions = headersGetAll(parts.headers, "sec-websocket-version");
+        let validVer = match versions {
+            Cons(v, Nil) -> trimOws(v) == "13",
+            _ -> false,
+        };
+        if (!validVer) {
+            Err(BadRequest("missing or invalid Sec-WebSocket-Version (expected unique 13)"))
+        } else {
+            let keys = headersGetAll(parts.headers, "sec-websocket-key");
+            match keys {
+                Cons(rawKey, Nil) -> {
+                    let k = trimOws(rawKey);
+                    match base64DecodeBytes(k) {
+                        Ok(CryptoMkBytes(_, decodedLen)) if (decodedLen == 16) -> {
+                            let accept = wsAcceptKey(k);
+                            Ok(Response {
+                                status: 101,
+                                headers: headersEmpty(),
+                                body: BodyUpgrade {
+                                    acceptKey: accept,
+                                    protocol: None,
+                                    onUpgrade: onUpgrade,
+                                },
+                            })
                         },
-                    })
-                }
-            },
+                        _ -> Err(BadRequest("Sec-WebSocket-Key must be Base64-encoded 16-byte nonce")),
+                    }
+                },
+                _ -> Err(BadRequest("missing or duplicate Sec-WebSocket-Key header")),
+            }
         }
     }
-}

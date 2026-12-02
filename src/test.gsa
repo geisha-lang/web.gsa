@@ -8,11 +8,11 @@ use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{DecodeErr}
 use web.core.{
     Method, Get, Post, Put, Patch, Delete, Head, Options,
-    Headers, Request, Response, ResponseBody,
+    Headers, RequestParts, Request, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
     FromJson, Service, call,
-    headersEmpty, headersGet, headersSet, headersToList,
-    requestNew, parseJsonAs, immBytesToString, stringToImmBytes,
+    headersEmpty, headersGet, headersSet, headersAppend, headersRemove, headersToList,
+    requestNew, finalizeResponseForMethod, parseJsonAs, immBytesToString, stringToImmBytes,
 }
 
 /// Materialized response snapshot returned by `TestClient`.
@@ -62,14 +62,28 @@ def splitTargetPathQuery(target: String): (String, String) = {
 }
 
 def mergeHeaders(defaults: Headers, overrides: Headers): Headers = {
-    let cur = cell headersToList(overrides);
-    let acc = cell defaults;
-    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-        match @cur {
+    let pairs = headersToList(overrides);
+    // Remove default entries once for every header name present in overrides
+    let curRm = cell pairs;
+    let stripped = cell defaults;
+    while (match @curRm { Nil -> false, Cons(_, _) -> true }) {
+        match @curRm {
+            Nil -> (),
+            Cons((k, _), rest) -> {
+                curRm <- rest;
+                stripped <- headersRemove(@stripped, k)
+            },
+        }
+    };
+    // Append all override values in original order, preserving multi-value headers
+    let curAdd = cell pairs;
+    let acc = cell @ stripped;
+    while (match @curAdd { Nil -> false, Cons(_, _) -> true }) {
+        match @curAdd {
             Nil -> (),
             Cons((k, v), rest) -> {
-                cur <- rest;
-                acc <- headersSet(@acc, k, v)
+                curAdd <- rest;
+                acc <- headersAppend(@acc, k, v)
             },
         }
     };
@@ -132,11 +146,26 @@ def materializeResponse(resp: Response): TestResponse = match resp.body {
     },
 }
 
-/// Dispatch an explicit `Request` through `client` via `Service.call`.
+/// Dispatch an explicit `Request` through `client` via `Service.call`, preserving
+/// `bodyBytes`, `pathParams`, `extensions`, `httpVersionMinor`, and multi-value headers.
 pub def (Service svc Request Response) => testSend(client: TestClient svc, req: Request): TestResponse = {
-    let merged = mergeHeaders(client.defaultHeaders, req.parts.headers);
-    let finalReq = requestNew(req.parts.method, req.parts.path, req.parts.rawQuery, merged, req.body);
-    materializeResponse(call(client.service, finalReq))
+    let p = req.parts;
+    let merged = mergeHeaders(client.defaultHeaders, p.headers);
+    let finalReq = Request {
+        parts: RequestParts {
+            method: p.method,
+            path: p.path,
+            rawQuery: p.rawQuery,
+            headers: merged,
+            pathParams: p.pathParams,
+            extensions: p.extensions,
+            httpVersionMinor: p.httpVersionMinor,
+        },
+        body: req.body,
+        bodyBytes: req.bodyBytes,
+    };
+    let resp = finalizeResponseForMethod(p.method, call(client.service, finalReq));
+    materializeResponse(resp)
 }
 
 pub instance (Service svc Request Response) => Service (TestClient svc) Request TestResponse {
@@ -154,7 +183,8 @@ pub def (Service svc Request Response) => testRequest(
     let (path, query) = splitTargetPathQuery(target);
     let merged = mergeHeaders(client.defaultHeaders, headers);
     let req = requestNew(method, path, query, merged, body);
-    materializeResponse(call(client.service, req))
+    let resp = finalizeResponseForMethod(method, call(client.service, req));
+    materializeResponse(resp)
 }
 
 /// Send a `GET` request to `target`.
