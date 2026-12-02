@@ -23,9 +23,9 @@ use compress.{MkBytes as CompMkBytes, gzipDecompress, bytesToString}
 use net.ws.{WsText, WsPing, WsPong, WsClose, wsConnect, wsSendTextMasked, wsRecv, wsSendClose, wsClose}
 use web.core.{
     RequestParts, Response, Json, Path, Text, Bytes,
-    WsFrameText, WsFramePing, WsFrameClose, UpgradeConn,
+    WsFrameText, WsFrameBinary, WsFramePing, WsFrameClose, UpgradeConn,
     FromJson, ToJson,
-    headersGet, responseText, responseSetHeader, sseResponse, sseData, sseEvent,
+    headersGet, responseEmpty, responseText, responseSetHeader, sseResponse, sseData, sseEvent,
     get, post, head, with, buildRouter, routerLayer,
 }
 use web.layer.{gzipLayer, signBearerToken, bearerAuthLayer, corsLayerDefault}
@@ -33,7 +33,7 @@ use web.request_id.{uuidV7RequestIdLayer}
 use web.server.{
     ServerConfig, ShutdownStatus, ShutdownClean, ShutdownTimedOut,
     serverConfig, startServer, runningServerPort, stopServer, stopServerGraceful,
-    staticDirRoute, wsUpgrade,
+    staticDirRoute, wsUpgrade, nextChunkBufCap,
 }
 use web.proto.{findHeaderEnd}
 
@@ -310,6 +310,119 @@ def wsReadServerFrameSimple(stream: TcpStream): (Int, String) = {
     (opcode, bufToString(out))
 }
 
+def wsWriteRawClientBytesFrame(
+    stream: TcpStream,
+    fin: Bool,
+    opcode: Int,
+    masked: Bool,
+    payload: ImmArray Int,
+): Void = {
+    let plen = immArrayLen(payload);
+    let hdrLen = if (masked) 6 else 2;
+    let total = hdrLen + plen;
+    let p = ptrAllocBytes(total);
+    let b0 = (if (fin) 128 else 0) | (opcode & 15);
+    let b1 = (if (masked) 128 else 0) | (plen & 127);
+    ptrSetByte(p, 0, b0);
+    ptrSetByte(p, 1, b1);
+    let m0 = 0x37;
+    let m1 = 0xfa;
+    let m2 = 0x21;
+    let m3 = 0x3d;
+    if (masked) {
+        ptrSetByte(p, 2, m0);
+        ptrSetByte(p, 3, m1);
+        ptrSetByte(p, 4, m2);
+        ptrSetByte(p, 5, m3)
+    } else ();
+    let i = cell 0;
+    while (@i < plen) {
+        let idx = @i;
+        let raw = immArrayGet(payload, idx) & 255;
+        let outB = if (masked) {
+            let mk = if ((idx & 3) == 0) m0
+                else if ((idx & 3) == 1) m1
+                else if ((idx & 3) == 2) m2
+                else m3;
+            raw ^ mk
+        } else {
+            raw
+        };
+        ptrSetByte(p, hdrLen + idx, outB);
+        i <- idx + 1
+    };
+    match tcpWritePtr(stream, p, total) {
+        Ok(_) -> (),
+        Err(e) -> panic("wsWriteRawClientBytesFrame failed: " + e),
+    }
+}
+
+def wsReadServerFrameBytes(stream: TcpStream): (Int, ImmArray Int) = {
+    let one = ptrAllocBytes(1);
+    let b0Cell = cell 0;
+    let b1Cell = cell 0;
+    let got = cell 0;
+    while (@got < 2) {
+        match tcpReadPtr(stream, one, 1) {
+            Ok(n) if (n == 1) -> {
+                if (@got == 0) b0Cell <- ptrByteAt(one, 0) & 255
+                else b1Cell <- ptrByteAt(one, 0) & 255;
+                got <- @got + 1
+            },
+            _ -> panic("EOF reading ws server frame header"),
+        }
+    };
+    let opcode = @b0Cell & 15;
+    let plen = @b1Cell & 127;
+    let out = arrayNew(plen, 0);
+    let pos = cell 0;
+    let tmp = ptrAllocBytes(256);
+    while (@pos < plen) {
+        let rem = plen - @pos;
+        let want = if (rem > 256) 256 else rem;
+        match tcpReadPtr(stream, tmp, want) {
+            Ok(n) if (n > 0) -> {
+                let i = cell 0;
+                while (@i < n) {
+                    arraySet(out, @pos, ptrByteAt(tmp, @i) & 255);
+                    pos <- @pos + 1;
+                    i <- @i + 1
+                }
+            },
+            _ -> panic("EOF reading ws server frame bytes payload"),
+        }
+    };
+    (opcode, arrayFreeze(out))
+}
+
+def makeImmBytes(vals: List Int): ImmArray Int = {
+    let n = cell 0;
+    let c0 = cell vals;
+    while (match @c0 { Nil -> false, Cons(_, _) -> true }) {
+        match @c0 {
+            Nil -> (),
+            Cons(_, r) -> {
+                n <- @n + 1;
+                c0 <- r
+            },
+        }
+    };
+    let arr = arrayNew(@n, 0);
+    let c1 = cell vals;
+    let idx = cell 0;
+    while (match @c1 { Nil -> false, Cons(_, _) -> true }) {
+        match @c1 {
+            Nil -> (),
+            Cons(v, r) -> {
+                arraySet(arr, @idx, v & 255);
+                idx <- @idx + 1;
+                c1 <- r
+            },
+        }
+    };
+    arrayFreeze(arr)
+}
+
 def testFullServer(): Void = {
     let tag = intToStr(i64ToInt(nowMs() & 2147483647i64));
     let tmpDir = "/tmp/geisha_web_static_" + tag;
@@ -320,6 +433,11 @@ def testFullServer(): Void = {
         Ok(_) -> (),
         Err(e) -> panic("writeFile failed: " + e),
     };
+    match writeFile(tmpDir + "/ver.txt", "abcdef") {
+        Ok(_) -> (),
+        Err(e) -> panic("writeFile ver failed: " + e),
+    };
+    let _ = run(command("touch", ["-t", "202311142213.20", tmpDir + "/ver.txt"]));
     match writeFile(outsideFile, "TOP_SECRET_OUTSIDE") {
         Ok(_) -> (),
         Err(e) -> panic("writeFile outside failed: " + e),
@@ -329,8 +447,11 @@ def testFullServer(): Void = {
     let secret = "server-test-secret";
     let baseRouter = match buildRouter((), [
         get("/ping", () -> "pong"),
+        get("/host-echo", (parts: RequestParts) -> match headersGet(parts.headers, "host") { Some(v) -> v, None -> "none" }),
         head("/explicit-head", () -> "should-never-appear-on-wire"),
         get("/empty204", () -> (204, "should-never-appear-on-wire")),
+        get("/reset205", () -> (205, "should-never-appear-on-wire")),
+        get("/raw101", () -> responseEmpty(101)),
         get("/bad-header", () -> responseSetHeader(responseText(200, "ok"), "x-evil", "good\r\nInjected: 1")),
         post("/echo", (Json(req): Json EchoReq) -> Json(EchoResp { echo: req.msg, doubled: req.n * 2 })),
         post("/chunked", (Text(body): Text) -> "chunked:" + body),
@@ -345,12 +466,17 @@ def testFullServer(): Void = {
         ]),
         staticDirRoute("/static", tmpDir),
         staticDirRoute("/:tenant/assets", tmpDir),
+        staticDirRoute("/fp/:filepath/collision", tmpDir),
         get("/ws", (parts: RequestParts) -> wsUpgrade(parts, (conn: UpgradeConn) -> {
             let running = cell true;
             while (@running) {
                 match conn.recv() {
                     Ok(WsFrameText(txt)) -> {
                         let _ = conn.sendText("ws-echo:" + txt);
+                        ()
+                    },
+                    Ok(WsFrameBinary(bs)) -> {
+                        let _ = conn.sendBinary(bs);
                         ()
                     },
                     Ok(WsFramePing(p)) -> {
@@ -720,7 +846,133 @@ def testFullServer(): Void = {
     assertTrue("ws_unmasked_close", opClose == 8);
     tcpClose(wsFrag);
 
-    // 16. Clean graceful shutdown returns ShutdownClean
+    // 16. Astra v2 P1-3: WebSocket binary frame with NUL & 0xFF + fragmented binary + invalid UTF-8 text -> 1007
+    let wsBin = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("wsBin connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(wsBin, 2000);
+    let _ = tcpWrite(
+        wsBin,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    );
+    let wsBin101 = readOneHttpResponse(wsBin);
+    assertTrue("ws_bin_101", strContains(wsBin101, "HTTP/1.1 101 Switching Protocols"));
+    // Single binary frame with A, NUL, B, 0xFF
+    let binPay = makeImmBytes([65, 0, 66, 255]);
+    wsWriteRawClientBytesFrame(wsBin, true, 2, true, binPay);
+    let (opBin, gotBin) = wsReadServerFrameBytes(wsBin);
+    assertTrue("ws_bin_opcode2", opBin == 2);
+    assertTrue("ws_bin_len4", immArrayLen(gotBin) == 4);
+    assertTrue("ws_bin_b0", immArrayGet(gotBin, 0) == 65);
+    assertTrue("ws_bin_b1_nul", immArrayGet(gotBin, 1) == 0);
+    assertTrue("ws_bin_b2", immArrayGet(gotBin, 2) == 66);
+    assertTrue("ws_bin_b3_ff", immArrayGet(gotBin, 3) == 255);
+    // Fragmented binary frame ([1, 0] + [2, 255]) with interleaved raw binary Ping ([0, 254])
+    wsWriteRawClientBytesFrame(wsBin, false, 2, true, makeImmBytes([1, 0]));
+    wsWriteRawClientBytesFrame(wsBin, true, 9, true, makeImmBytes([0, 254]));
+    wsWriteRawClientBytesFrame(wsBin, true, 0, true, makeImmBytes([2, 255]));
+    let (opRawPong, gotRawPong) = wsReadServerFrameBytes(wsBin);
+    assertTrue("ws_raw_pong_op", opRawPong == 10);
+    assertTrue("ws_raw_pong_bytes", immArrayLen(gotRawPong) == 2 && immArrayGet(gotRawPong, 0) == 0 && immArrayGet(gotRawPong, 1) == 254);
+    let (opFragBin, gotFragBin) = wsReadServerFrameBytes(wsBin);
+    assertTrue("ws_frag_bin_op2", opFragBin == 2);
+    assertTrue("ws_frag_bin_len4", immArrayLen(gotFragBin) == 4 && immArrayGet(gotFragBin, 1) == 0 && immArrayGet(gotFragBin, 3) == 255);
+    // Invalid UTF-8 in Text frame (opcode 1, bare 0xFF) MUST close with 1007
+    wsWriteRawClientBytesFrame(wsBin, true, 1, true, makeImmBytes([0xFF]));
+    let (opUtf8Close, closeBytes) = wsReadServerFrameBytes(wsBin);
+    assertTrue("ws_bad_utf8_close_op", opUtf8Close == 8);
+    assertTrue(
+        "ws_bad_utf8_close_1007",
+        immArrayLen(closeBytes) >= 2
+        && (((immArrayGet(closeBytes, 0) << 8) | immArrayGet(closeBytes, 1)) == 1007),
+    );
+    tcpClose(wsBin);
+
+    // 17. Astra v2 P1-1 & Edge cases: same-size same-mtime different-content If-Range, HEAD+Range,
+    // If-None-Match backslash opaque-tag, and parent :filepath param collision
+    let verResp1 = immToStr(sendRawOnce(port, "GET /static/ver.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    let verEtag1 = extractHeaderLineValue(verResp1, "etag: ");
+    assertTrue("ver_etag1_strong", strLen(verEtag1) > 4 && strByteAt(verEtag1, 0) == 34);
+    // Overwrite with same size ("UVWXYZ") AND pin identical mtime!
+    match writeFile(tmpDir + "/ver.txt", "UVWXYZ") {
+        Ok(_) -> (),
+        Err(e) -> panic("overwrite ver.txt failed: " + e),
+    };
+    let _ = run(command("touch", ["-t", "202311142213.20", tmpDir + "/ver.txt"]));
+    let verResp2 = immToStr(sendRawOnce(port, "GET /static/ver.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    let verEtag2 = extractHeaderLineValue(verResp2, "etag: ");
+    assertTrue("ver_etag_changes_on_content", verEtag1 != verEtag2);
+    // If-Range with old etag1 MUST return full 200 OK ("UVWXYZ"), NOT 206 ("WX")!
+    let verIfRange = immToStr(sendRawOnce(
+        port,
+        "GET /static/ver.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-3\r\nIf-Range: " + verEtag1 + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("ver_ifrange_full_200", strContains(verIfRange, "HTTP/1.1 200 OK"));
+    assertEq("ver_ifrange_full_body", strSlice(verIfRange, findHeaderEnd(verIfRange), strLen(verIfRange)), "UVWXYZ");
+    // HEAD with Range MUST ignore Range and return full 200 OK with Content-Length: 6 and 0 body bytes
+    let headRange = immToStr(sendRawOnce(
+        port,
+        "HEAD /static/ver.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-3\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("head_range_200", strContains(headRange, "HTTP/1.1 200 OK"));
+    assertTrue("head_range_cl6", strContains(headRange, "content-length: 6"));
+    assertEq("head_range_empty_body", strSlice(headRange, findHeaderEnd(headRange), strLen(headRange)), "");
+    // RFC 9110 §8.8.3: opaque-tag ending with backslash BEFORE comma must NOT escape closing quote
+    let inmBackslash = immToStr(sendRawOnce(
+        port,
+        "GET /static/ver.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"abc\\\", " + verEtag2 + "\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("inm_backslash_304", strContains(inmBackslash, "HTTP/1.1 304 Not Modified"));
+    // Parent route with :filepath parameter MUST NOT collide with staticDirRoute wildcard
+    let fpCollision = immToStr(sendRawOnce(
+        port,
+        "GET /fp/parent-fp/collision/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("static_parent_filepath_200", strContains(fpCollision, "HTTP/1.1 200 OK"));
+    assertTrue("static_parent_filepath_body", strContains(fpCollision, staticContent));
+
+    // 18. Astra v2 P1-2: 205 Reset Content emits Content-Length: 0 on keep-alive (no client timeout) + 101 isolated
+    let ka205 = match tcpConnect("127.0.0.1", port) {
+        Ok(s) -> s,
+        Err(e) -> panic("ka205 connect failed: " + e),
+    };
+    let _ = tcpSetReadTimeout(ka205, 1000);
+    let _ = tcpWrite(ka205, "GET /reset205 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    let r205 = readOneHttpResponse(ka205);
+    assertTrue("srv_205_status", strContains(r205, "HTTP/1.1 205 Reset Content"));
+    assertTrue("srv_205_cl0", strContains(r205, "content-length: 0"));
+    assertEq("srv_205_empty", strSlice(r205, findHeaderEnd(r205), strLen(r205)), "");
+    // Immediately reuse SAME keep-alive connection for a second request!
+    let _ = tcpWrite(ka205, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let after205 = immToStr(readAllBytesFromStream(ka205));
+    tcpClose(ka205);
+    assertTrue("after_205_ka_200", strContains(after205, "HTTP/1.1 200 OK"));
+    assertTrue("after_205_ka_pong", strContains(after205, "pong"));
+
+    let raw101 = immToStr(sendRawOnce(port, "GET /raw101 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    assertTrue("raw_101_blocked_500", strContains(raw101, "HTTP/1.1 500 Internal Server Error"));
+
+    // 19. Remaining edge cases: early HEAD parse error has 0 body, absolute-form effective Host,
+    // HTTP/1.0 Connection: close, keep-alive closes, and nextChunkBufCap clamping
+    let earlyHead400 = immToStr(sendRawOnce(port, "HEAD /ping HTTP/1.1\r\nBad Header : x\r\n\r\n"));
+    assertTrue("early_head_400_status", strContains(earlyHead400, "HTTP/1.1 400 Bad Request"));
+    assertEq("early_head_400_empty_body", strSlice(earlyHead400, findHeaderEnd(earlyHead400), strLen(earlyHead400)), "");
+
+    let absHostResp = immToStr(sendRawOnce(
+        port,
+        "GET http://virtual.example:8443/host-echo HTTP/1.1\r\nHost: ignored.local\r\nConnection: close\r\n\r\n",
+    ));
+    assertTrue("abs_host_200", strContains(absHostResp, "HTTP/1.1 200 OK"));
+    assertEq("abs_host_body", strSlice(absHostResp, findHeaderEnd(absHostResp), strLen(absHostResp)), "virtual.example:8443");
+
+    let http10CloseKa = immToStr(sendRawOnce(port, "GET /ping HTTP/1.0\r\nConnection: close, keep-alive\r\n\r\n"));
+    assertTrue("http10_close_beats_ka", strContains(http10CloseKa, "connection: close"));
+
+    assertTrue("cap_clamp", match nextChunkBufCap(8i64, 15i64, 16i64) { Some(v) -> v == 16i64, None -> false });
+    assertTrue("cap_exceed", match nextChunkBufCap(8i64, 17i64, 16i64) { None -> true, Some(_) -> false });
+
+    // 20. Clean graceful shutdown returns ShutdownClean
     let stClean = stopServerGraceful(srv);
     assertTrue("shutdown_clean", match stClean { ShutdownClean -> true, ShutdownTimedOut { remainingConns: _ } -> false });
     let _ = removeFile(outsideFile);
@@ -728,14 +980,14 @@ def testFullServer(): Void = {
     ()
 }
 
-/// P2-4 (`maxRequestsPerConn` close header) & P1-8 (bounded `shutdownGraceMs` timeout)
+/// P2-4 (`maxRequestsPerConn` close header) & P1-5 (exact 20ms grace period + sole-owner shutdown)
 def testMaxReqAndBoundedShutdown(): Void = {
     let inHandler = atomicNew(0);
     let r0 = match buildRouter((), [
         get("/fast", () -> "ok"),
         get("/slow", () -> {
             atomicStore(inHandler, 1);
-            sleepMs(350);
+            sleepMs(260);
             "done"
         }),
     ]) {
@@ -755,7 +1007,7 @@ def testMaxReqAndBoundedShutdown(): Void = {
         maxHeaderCount: cfg0.maxHeaderCount,
         maxBodyBytes: 4096i64,
         maxRequestsPerConn: 2,
-        shutdownGraceMs: 40,
+        shutdownGraceMs: 20,
     };
     let srv = match startServer(cfg, r0) {
         Ok(s) -> s,
@@ -777,23 +1029,30 @@ def testMaxReqAndBoundedShutdown(): Void = {
     tcpClose(c);
     assertTrue("maxreq_2_close", strContains(r2, "connection: close"));
 
-    // P1-8: Launch a slow in-flight request (350ms), then call stopServerGraceful with 40ms grace.
-    // Must return ShutdownTimedOut promptly (< 280ms) instead of blocking indefinitely.
+    // P1-5: Launch a slow in-flight request (260ms), then call stopServerGraceful with 20ms grace.
+    // Must return ShutdownTimedOut right around 20ms (< 100ms, NOT 155ms!), and cancelled handler
+    // must NOT write a response after cancellation.
+    let clientSawDone = atomicNew(0);
     let _ = spawn(() -> {
-        let _ = sendRawOnce(port, "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let resp = immToStr(sendRawOnce(port, "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+        if (strContains(resp, "done")) {
+            atomicStore(clientSawDone, 1)
+        } else ();
         ()
     });
     let waitStart = monotonicMs();
     while (atomicLoad(inHandler) == 0 && monotonicMs() - waitStart < 1000i64) {
-        sleepMs(5)
+        sleepMs(2)
     };
     assertTrue("slow_handler_entered", atomicLoad(inHandler) == 1);
     let t0 = monotonicMs();
     let shutRes = stopServerGraceful(srv);
     let elapsed = monotonicMs() - t0;
     assertTrue("bounded_shutdown_timedout", match shutRes { ShutdownTimedOut { remainingConns } -> remainingConns >= 1, ShutdownClean -> false });
-    assertTrue("bounded_shutdown_prompt", elapsed < 280i64);
-    sleepMs(350)
+    assertTrue("bounded_shutdown_strict_deadline", elapsed < 100i64);
+    // Allow background reaper to finish joining worker cleanly after handler wakes
+    sleepMs(300);
+    assertTrue("cancelled_handler_skipped_write", atomicLoad(clientSawDone) == 0)
 }
 
 pub def main(): Void = {

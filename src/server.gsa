@@ -37,24 +37,21 @@ use sys.net.{
 use sys.time.{monotonicMs, sleepMs}
 use crypto.{Bytes as CryptoBytes, MkBytes as CryptoMkBytes, base64DecodeBytes}
 use net.stream.{ByteStream, streamReadPtr, streamReadExactPtr, streamWritePtr, streamWrite}
-use net.ws.{
-    WsConn,
-    wsAcceptKey,
-    wsSendText, wsSendPing, wsSendPong, wsSendClose,
-}
+use net.ws.{wsAcceptKey}
 use web.core.{
     Method, Get, Head,
     Headers, Request, RequestParts, Response, ResponseBody,
     BodyEmpty, BodyText, BodyBytes, BodyFile, BodyStream, BodyUpgrade,
-    WsFrame, WsFrameText, WsFramePing, WsFramePong, WsFrameClose, UpgradeConn,
+    WsFrame, WsFrameText, WsFrameBinary, WsFramePing, WsFramePong, WsFrameClose, UpgradeConn,
     ApiError, BadRequest, Forbidden, NotFound,
     Service, call, IntoResponse, intoResponse,
     Route, get,
-    methodFromString, reasonPhrase, isBodylessStatus, finalizeResponseForMethod,
+    methodFromString, reasonPhrase, isBodylessStatus, isNoContentLengthStatus,
+    isValidUtf8Bytes, finalizeResponseForMethod,
     headersEmpty, headersAppend, headersGet, headersGetAll, headersHas, headersRemove, headersSet, headersToList,
     requestWithVersion,
     responseEmpty, responseText,
-    immBytesToString,
+    stringToImmBytes, immBytesToString,
 }
 use web.path.{resolveStaticPath, trimTrailingSlashes}
 use web.proto.{
@@ -108,18 +105,23 @@ pub data ShutdownStatus : Eq {
     ShutdownTimedOut { remainingConns: Int },
 }
 
+/// Active TCP connection record with **single-owner close** semantics:
+/// - Only the thread owning `stream` (accept loop on send failure, or the I/O worker upon exiting
+///   `handleTcpConnection`) ever calls `tcpClose(ac.stream)`.
+/// - Shutdown cancellation ONLY sets `cancelled` and calls `tcpShutdown(..., ShutdownBoth)` to wake
+///   blocked socket I/O, guaranteeing the OS fd is never closed and recycled concurrently.
 data ActiveConn {
     ActiveConn {
         id: Int,
         stream: TcpStream,
-        closed: AtomicInt,
+        cancelled: AtomicInt,
     }
 }
 
-def closeActiveConnOnce(ac: ActiveConn, forceBoth: Bool): Void =
-    if (atomicAdd(ac.closed, 1) == 0) {
-        let _ = tcpShutdown(ac.stream, if (forceBoth) ShutdownBoth else ShutdownWrite);
-        tcpClose(ac.stream)
+def cancelActiveConn(ac: ActiveConn): Void =
+    if (atomicAdd(ac.cancelled, 1) == 0) {
+        let _ = tcpShutdown(ac.stream, ShutdownBoth);
+        ()
     } else ()
 
 def registerActiveConn(reg: MVar (List ActiveConn), ac: ActiveConn): Void = {
@@ -145,7 +147,7 @@ def unregisterActiveConn(reg: MVar (List ActiveConn), connId: Int): Void = {
     mvarPut(reg, listRev(@kept))
 }
 
-def forceCloseAllActiveConns(reg: MVar (List ActiveConn)): Void = {
+def cancelAllActiveConns(reg: MVar (List ActiveConn)): Void = {
     let snapshot = mvarTake(reg);
     mvarPut(reg, snapshot);
     let it = cell snapshot;
@@ -154,7 +156,7 @@ def forceCloseAllActiveConns(reg: MVar (List ActiveConn)): Void = {
             Nil -> (),
             Cons(ac, rest) -> {
                 it <- rest;
-                closeActiveConnOnce(ac, true)
+                cancelActiveConn(ac)
             },
         }
     }
@@ -200,6 +202,7 @@ pub data RunningServer {
         port: Int,
         shutdown: ShutdownHandle,
         shutdownGraceMs: Int,
+        shutdownDeadlineMs: MVar Int64,
         activeConns: AtomicInt,
         activeReg: MVar (List ActiveConn),
         doneChan: Chan ShutdownStatus,
@@ -210,31 +213,47 @@ pub data RunningServer {
 /// Return the bound TCP port of a `RunningServer` (useful when binding `port = 0`).
 pub def runningServerPort(srv: RunningServer): Int = srv.port
 
-/// Initiate graceful shutdown and wait up to `shutdownGraceMs` for active connections to finish.
+/// Initiate graceful shutdown and wait up to `shutdownGraceMs` (single shared deadline)
+/// for active connections to drain.
 ///
-/// When the grace deadline expires, proactively shuts down and closes all registered active
-/// sockets to wake blocked I/O, and returns `ShutdownTimedOut { remainingConns }` on time
-/// rather than hanging indefinitely if a user handler is stuck in uninterruptible compute.
+/// When the grace deadline expires, proactively requests cancellation (`tcpShutdown(ShutdownBoth)`
+/// without concurrent `tcpClose`, preserving unique fd ownership in each worker) and returns
+/// `ShutdownTimedOut { remainingConns }` right on deadline while the accept Actor reaps remaining
+/// worker threads in the background once their handlers return.
 pub def stopServerGraceful(srv: RunningServer): ShutdownStatus = {
-    triggerShutdown(srv.shutdown);
     let grace = if (srv.shutdownGraceMs > 0) srv.shutdownGraceMs else 1000;
-    let deadline = monotonicMs() + intToI64(grace) + intToI64(150);
+    let deadline = monotonicMs() + intToI64(grace);
+    let prevDl = mvarTake(srv.shutdownDeadlineMs);
+    mvarPut(srv.shutdownDeadlineMs, if (prevDl > intToI64(0)) prevDl else deadline);
+    triggerShutdown(srv.shutdown);
     let result: Cell (Option ShutdownStatus) = cell None;
     while (match @result { None -> true, Some(_) -> false } && monotonicMs() < deadline) {
         match chanTryRecv(srv.doneChan) {
             Some(st) -> result <- Some(st),
-            None -> sleepMs(5),
+            None -> sleepMs(2),
         }
     };
     match @result {
-        Some(st) -> {
+        Some(ShutdownClean) -> {
             actorStop(srv.acceptActor);
-            st
+            ShutdownClean
         },
+        Some(ShutdownTimedOut { remainingConns }) ->
+            // Accept actor continues reaping remaining workers in the background; do not block here.
+            ShutdownTimedOut { remainingConns: remainingConns },
         None -> {
-            forceCloseAllActiveConns(srv.activeReg);
-            let rem = atomicLoad(srv.activeConns);
-            ShutdownTimedOut { remainingConns: if (rem > 0) rem else 1 }
+            cancelAllActiveConns(srv.activeReg);
+            match chanTryRecv(srv.doneChan) {
+                Some(ShutdownClean) -> {
+                    actorStop(srv.acceptActor);
+                    ShutdownClean
+                },
+                Some(st) -> st,
+                None -> {
+                    let rem = atomicLoad(srv.activeConns);
+                    ShutdownTimedOut { remainingConns: if (rem > 0) rem else 1 }
+                },
+            }
         },
     }
 }
@@ -576,6 +595,25 @@ def readCrlfLine(
     @out
 }
 
+/// Pure 64-bit overflow-safe capacity doubling helper clamped to `hardCap` (never overflows 32-bit `Int`).
+pub def nextChunkBufCap(currentCap: Int64, needed: Int64, hardCap: Int64): Option Int64 =
+    if (needed < intToI64(0) || hardCap < intToI64(0) || needed > hardCap) {
+        None
+    } else if (needed <= currentCap) {
+        Some(currentCap)
+    } else {
+        let nc = cellNew(if (currentCap > intToI64(0)) currentCap else intToI64(1));
+        while (@nc < needed) {
+            let cur = @nc;
+            if (cur >= hardCap / intToI64(2)) {
+                nc <- hardCap
+            } else {
+                nc <- cur * intToI64(2)
+            }
+        };
+        Some(@nc)
+    }
+
 def readChunkedBodyBytes(
     stream,
     reader: BufReader,
@@ -634,34 +672,35 @@ def readChunkedBodyBytes(
                                     } else {
                                         let needCap64 = @total64 + sz64;
                                         if (needCap64 > @cap64) {
-                                            let nc64 = cell @ cap64;
-                                            while (@nc64 < needCap64) {
-                                                let doubled = @nc64 * intToI64(2);
-                                                if (doubled > hardCap64) {
-                                                    nc64 <- hardCap64
-                                                } else {
-                                                    nc64 <- doubled
-                                                }
-                                            };
-                                            let nextArr = arrayNew(i64ToInt(@nc64), 0);
-                                            let oldArr = @acc;
-                                            let curLen = i64ToInt(@total64);
-                                            let k = cell 0;
-                                            while (@k < curLen) {
-                                                arraySet(nextArr, @k, arrayGet(oldArr, @k));
-                                                k <- @k + 1
-                                            };
-                                            acc <- nextArr;
-                                            cap64 <- @nc64
+                                            match nextChunkBufCap(@cap64, needCap64, hardCap64) {
+                                                None -> err <- Some(ProtoError {
+                                                    status: 413,
+                                                    message: "chunked request payload exceeds buffer limit",
+                                                }),
+                                                Some(nc64) -> {
+                                                    let nextArr = arrayNew(i64ToInt(nc64), 0);
+                                                    let oldArr = @acc;
+                                                    let curLen = i64ToInt(@total64);
+                                                    let k = cell 0;
+                                                    while (@k < curLen) {
+                                                        arraySet(nextArr, @k, arrayGet(oldArr, @k));
+                                                        k <- @k + 1
+                                                    };
+                                                    acc <- nextArr;
+                                                    cap64 <- nc64
+                                                },
+                                            }
                                         } else ();
-                                        let dst = @acc;
-                                        let base = i64ToInt(@total64);
-                                        let j = cell 0;
-                                        while (@j < sz) {
-                                            arraySet(dst, base + @j, immArrayGet(chunk, @j));
-                                            j <- @j + 1
-                                        };
-                                        total64 <- needCap64
+                                        if (match @err { None -> true, Some(_) -> false }) {
+                                            let dst = @acc;
+                                            let base = i64ToInt(@total64);
+                                            let j = cell 0;
+                                            while (@j < sz) {
+                                                arraySet(dst, base + @j, immArrayGet(chunk, @j));
+                                                j <- @j + 1
+                                            };
+                                            total64 <- needCap64
+                                        } else ()
                                     },
                             },
                         }
@@ -708,14 +747,14 @@ def wsDecodeExtendedLen64(
         ((b4 & 127) << 24) | ((b5 & 255) << 16) | ((b6 & 255) << 8) | (b7 & 255)
     }
 
-/// Persistent per-connection fragmentation state (100% `Send` via `MVar`) so interleaved
-/// Ping/Pong control frames (RFC 6455 §5.4) can be delivered to the handler without losing
-/// in-progress fragments.
+/// Persistent per-connection fragmentation state (100% `Send` via `MVar`) storing raw unmasked
+/// byte chunks so binary frames (including `0x00` / non-UTF-8 bytes) and multi-byte UTF-8 text
+/// split across frame boundaries are reassembled losslessly and interleaved Ping/Pong frames work.
 data WsFragState {
     WsFragState {
         active: Bool,
         opcode: Int,
-        chunksRev: List String,
+        chunksRev: List (ImmArray Int),
         totalBytes: Int,
     }
 }
@@ -728,19 +767,85 @@ def wsRecvStateNew(): MVar WsFragState =
         totalBytes: 0,
     })
 
-def wsJoinChunksRev(chunksRev: List String): String = {
-    let out = bufNew();
+def wsJoinByteChunksRev(chunksRev: List (ImmArray Int), totalBytes: Int): ImmArray Int = {
+    let out = arrayNew(totalBytes, 0);
+    let pos = cell 0;
     let cur = cell listRev(chunksRev);
     while (match @cur { Nil -> false, Cons(_, _) -> true }) {
         match @cur {
             Nil -> (),
-            Cons(part, rest) -> {
-                bufPushStr(out, part);
+            Cons(chunk, rest) -> {
+                let cn = immArrayLen(chunk);
+                let i = cell 0;
+                while (@i < cn) {
+                    arraySet(out, @pos, immArrayGet(chunk, @i) & 255);
+                    pos <- @pos + 1;
+                    i <- @i + 1
+                };
                 cur <- rest
             },
         }
     };
-    bufToString(out)
+    arrayFreeze(out)
+}
+
+def wsIsValidCloseCode(code: Int): Bool =
+    (code >= 1000 && code <= 1003)
+    || (code >= 1007 && code <= 1011)
+    || (code >= 3000 && code <= 4999)
+
+/// Write an unmasked RFC 6455 server-role WebSocket frame with arbitrary raw payload bytes.
+def wsSendFrameRaw(
+    stream,
+    opcode: Int,
+    payload: ImmArray Int,
+): (ByteStream s) => (s, Int, ImmArray Int) -> Result Void String = {
+    let plen = immArrayLen(payload);
+    let hdrLen = if (plen < 126) 2 else if (plen <= 65535) 4 else 10;
+    let total = hdrLen + plen;
+    let p = ptrAllocBytes(total);
+    ptrSetByte(p, 0, 128 | (opcode & 15));
+    if (plen < 126) {
+        ptrSetByte(p, 1, plen & 127)
+    } else if (plen <= 65535) {
+        ptrSetByte(p, 1, 126);
+        ptrSetByte(p, 2, (plen >>> 8) & 255);
+        ptrSetByte(p, 3, plen & 255)
+    } else {
+        ptrSetByte(p, 1, 127);
+        ptrSetByte(p, 2, 0);
+        ptrSetByte(p, 3, 0);
+        ptrSetByte(p, 4, 0);
+        ptrSetByte(p, 5, 0);
+        ptrSetByte(p, 6, (plen >>> 24) & 255);
+        ptrSetByte(p, 7, (plen >>> 16) & 255);
+        ptrSetByte(p, 8, (plen >>> 8) & 255);
+        ptrSetByte(p, 9, plen & 255)
+    };
+    let i = cell 0;
+    while (@i < plen) {
+        ptrSetByte(p, hdrLen + @i, immArrayGet(payload, @i) & 255);
+        i <- @i + 1
+    };
+    streamWritePtr(stream, p, total)
+}
+
+def wsSendCloseRaw(
+    stream,
+    code: Int,
+    reason: String,
+): (ByteStream s) => (s, Int, String) -> Result Void String = {
+    let rBytes = stringToImmBytes(reason);
+    let rLen = if (immArrayLen(rBytes) > 123) 123 else immArrayLen(rBytes);
+    let arr = arrayNew(2 + rLen, 0);
+    arraySet(arr, 0, (code >>> 8) & 255);
+    arraySet(arr, 1, code & 255);
+    let i = cell 0;
+    while (@i < rLen) {
+        arraySet(arr, 2 + @i, immArrayGet(rBytes, @i) & 255);
+        i <- @i + 1
+    };
+    wsSendFrameRaw(stream, 8, arrayFreeze(arr))
 }
 
 def wsReadSingleFrame(
@@ -837,11 +942,24 @@ def wsReadSingleFrame(
     }
 }
 
+def wsDeliverAssembledData(
+    stream,
+    opcode: Int,
+    fullBytes: ImmArray Int,
+): (ByteStream s) => (s, Int, ImmArray Int) -> Result WsFrame String =
+    if (opcode == 2) {
+        Ok(WsFrameBinary(fullBytes))
+    } else if (!isValidUtf8Bytes(fullBytes)) {
+        let _ = wsSendCloseRaw(stream, 1007, "invalid UTF-8 in text frame");
+        Err("invalid UTF-8 in WebSocket text frame")
+    } else {
+        Ok(WsFrameText(immBytesToString(fullBytes)))
+    }
+
 def wsServerRecvMessage(
     stream,
-    wsConn: WsConn s,
     stVar: MVar WsFragState,
-): (ByteStream s) => (s, WsConn s, MVar WsFragState) -> Result WsFrame String = {
+): (ByteStream s) => (s, MVar WsFragState) -> Result WsFrame String = {
     let maxMsg = wsMaxMessageBytes();
     let done = cell false;
     let out: Cell (Result WsFrame String) = cell Err("WebSocket closed");
@@ -849,7 +967,7 @@ def wsServerRecvMessage(
         match wsReadSingleFrame(stream, maxMsg) {
             Err((closeCode, msg)) -> {
                 if (closeCode != 1006) {
-                    let _ = wsSendClose(wsConn, closeCode, msg);
+                    let _ = wsSendCloseRaw(stream, closeCode, msg);
                     ()
                 } else ();
                 out <- Err(msg);
@@ -858,48 +976,61 @@ def wsServerRecvMessage(
             Ok((fin, opcode, payload)) -> {
                 let plen = immArrayLen(payload);
                 if (opcode == 8) {
-                    // Close frame
+                    // Close frame (RFC 6455 §5.5.1 & §7.4.1)
                     if (plen == 1) {
-                        let _ = wsSendClose(wsConn, 1002, "invalid close payload length 1");
+                        let _ = wsSendCloseRaw(stream, 1002, "invalid close payload length 1");
                         out <- Err("invalid WebSocket close frame length 1");
                         done <- true
                     } else if (plen >= 2) {
                         let code = ((immArrayGet(payload, 0) & 255) << 8) | (immArrayGet(payload, 1) & 255);
-                        let reasonBuf = bufNew();
-                        let j = cell 2;
-                        while (@j < plen) {
-                            bufPushByte(reasonBuf, immArrayGet(payload, @j) & 255);
-                            j <- @j + 1
-                        };
-                        out <- Ok(WsFrameClose(code, bufToString(reasonBuf)));
-                        done <- true
+                        if (!wsIsValidCloseCode(code)) {
+                            let _ = wsSendCloseRaw(stream, 1002, "invalid close status code");
+                            out <- Err("invalid WebSocket close status code");
+                            done <- true
+                        } else {
+                            let reasonArr = arrayNew(plen - 2, 0);
+                            let j = cell 2;
+                            while (@j < plen) {
+                                arraySet(reasonArr, @j - 2, immArrayGet(payload, @j) & 255);
+                                j <- @j + 1
+                            };
+                            let reasonBytes = arrayFreeze(reasonArr);
+                            if (!isValidUtf8Bytes(reasonBytes)) {
+                                let _ = wsSendCloseRaw(stream, 1007, "invalid UTF-8 in close reason");
+                                out <- Err("invalid UTF-8 in WebSocket close reason");
+                                done <- true
+                            } else {
+                                out <- Ok(WsFrameClose(code, immBytesToString(reasonBytes)));
+                                done <- true
+                            }
+                        }
                     } else {
                         out <- Ok(WsFrameClose(1000, ""));
                         done <- true
                     }
                 } else if (opcode == 9) {
-                    // Control frames may be interleaved inside fragmented data messages (RFC 6455 §5.4)
-                    out <- Ok(WsFramePing(immBytesToString(payload)));
+                    // Control frames carry arbitrary raw bytes and may interleave inside fragments (RFC 6455 §5.4-5.5)
+                    out <- Ok(WsFramePing(payload));
                     done <- true
                 } else if (opcode == 10) {
-                    out <- Ok(WsFramePong(immBytesToString(payload)));
+                    out <- Ok(WsFramePong(payload));
                     done <- true
                 } else if (opcode == 1 || opcode == 2) {
                     let st = mvarTake(stVar);
                     if (st.active) {
                         mvarPut(stVar, st);
-                        let _ = wsSendClose(wsConn, 1002, "new data frame before fragmented message completed");
+                        let _ = wsSendCloseRaw(stream, 1002, "new data frame before fragmented message completed");
                         out <- Err("unexpected WebSocket data frame during fragmentation");
                         done <- true
                     } else if (fin) {
                         mvarPut(stVar, st);
-                        out <- Ok(WsFrameText(immBytesToString(payload)));
+                        out <- wsDeliverAssembledData(stream, opcode, payload);
                         done <- true
                     } else {
                         mvarPut(stVar, WsFragState {
                             active: true,
                             opcode: opcode,
-                            chunksRev: Cons(immBytesToString(payload), Nil),
+                            chunksRev: Cons(payload, Nil),
                             totalBytes: plen,
                         })
                     }
@@ -907,7 +1038,7 @@ def wsServerRecvMessage(
                     let st = mvarTake(stVar);
                     if (!st.active) {
                         mvarPut(stVar, st);
-                        let _ = wsSendClose(wsConn, 1002, "unexpected continuation frame");
+                        let _ = wsSendCloseRaw(stream, 1002, "unexpected continuation frame");
                         out <- Err("unexpected WebSocket continuation frame");
                         done <- true
                     } else if (st.totalBytes + plen > maxMsg) {
@@ -917,32 +1048,34 @@ def wsServerRecvMessage(
                             chunksRev: Nil,
                             totalBytes: 0,
                         });
-                        let _ = wsSendClose(wsConn, 1009, "reassembled message too large");
+                        let _ = wsSendCloseRaw(stream, 1009, "reassembled message too large");
                         out <- Err("reassembled WebSocket message exceeds limit");
                         done <- true
                     } else {
-                        let nextChunks = Cons(immBytesToString(payload), st.chunksRev);
+                        let nextChunks = Cons(payload, st.chunksRev);
+                        let nextTotal = st.totalBytes + plen;
                         if (fin) {
-                            let fullMsg = wsJoinChunksRev(nextChunks);
+                            let initOpcode = st.opcode;
+                            let fullBytes = wsJoinByteChunksRev(nextChunks, nextTotal);
                             mvarPut(stVar, WsFragState {
                                 active: false,
                                 opcode: 0,
                                 chunksRev: Nil,
                                 totalBytes: 0,
                             });
-                            out <- Ok(WsFrameText(fullMsg));
+                            out <- wsDeliverAssembledData(stream, initOpcode, fullBytes);
                             done <- true
                         } else {
                             mvarPut(stVar, WsFragState {
                                 active: true,
                                 opcode: st.opcode,
                                 chunksRev: nextChunks,
-                                totalBytes: st.totalBytes + plen,
+                                totalBytes: nextTotal,
                             })
                         }
                     }
                 } else {
-                    let _ = wsSendClose(wsConn, 1002, "unsupported WebSocket opcode");
+                    let _ = wsSendCloseRaw(stream, 1002, "unsupported WebSocket opcode");
                     out <- Err("unsupported WebSocket opcode");
                     done <- true
                 }
@@ -1053,16 +1186,26 @@ def formatResponseHead(status: Int, headers: Headers): String = {
     bufToString(out)
 }
 
+data FileWriteOutcome {
+    FileWriteDone(Bool),
+    FilePreHeadErr(String),
+    FilePostHeadIoErr(String),
+}
+
 /// Atomically open `path` via `withMmap`, verify the real mapped length against the requested
 /// `(offset, length)` BEFORE writing any HTTP status line, then write headers + exact mapped bytes.
+///
+/// Strictly separates pre-head failures (returns a clean `500`) from post-head socket I/O failures
+/// (returns `Err(e)` to terminate the TCP connection immediately without appending a second status line).
 def writeFileResponseAtomic(
     stream,
+    reqMethod: Method,
     resp: Response,
     path: String,
     offset: Int64,
     length: Int64,
     wantKeepAlive: Bool,
-): (ByteStream s) => (s, Response, String, Int64, Int64, Bool) -> Result Bool String = {
+): (ByteStream s) => (s, Method, Response, String, Int64, Int64, Bool) -> Result Bool String = {
     let cleanHdrs = headersRemove(resp.headers, "transfer-encoding");
     if (length == intToI64(0) && offset == intToI64(0)) {
         // Fast path for empty 0-byte files (mmap on 0-length files may fail on some OSes)
@@ -1075,12 +1218,12 @@ def writeFileResponseAtomic(
             let fileLen = mm.len;
             let exactRequired = resp.status == 206 || offset > intToI64(0);
             if (offset < intToI64(0) || offset > fileLen) {
-                Err("file range offset out of bounds after mmap")
+                FilePreHeadErr("file range offset out of bounds after mmap")
             } else {
                 let avail = fileLen - offset;
                 if (exactRequired && length >= intToI64(0) && length > avail) {
-                    // File shrank between stat and mmap: fail BEFORE writing HTTP status line!
-                    Err("file truncated before response transmission")
+                    // File shrank before head was written: safe to return 500
+                    FilePreHeadErr("file truncated before response transmission")
                 } else {
                     let sendLen = if (length < intToI64(0) || !exactRequired) {
                         if (length >= intToI64(0) && length <= avail) length else avail
@@ -1089,42 +1232,36 @@ def writeFileResponseAtomic(
                     };
                     let h0 = headersSet(cleanHdrs, "content-length", i64ToStr(sendLen));
                     let h1 = headersSet(h0, "connection", if (wantKeepAlive) "keep-alive" else "close");
-                    let _ = streamWrite(stream, formatResponseHead(resp.status, h1))?;
-                    let sent = cell intToI64(0);
-                    let err: Cell (Option String) = cell None;
-                    while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
-                        let rem = sendLen - @sent;
-                        let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
-                        let p = offset64(mm.ptr, offset + @sent);
-                        match streamWritePtr(stream, p, step) {
-                            Ok(_) -> sent <- @sent + intToI64(step),
-                            Err(e) -> err <- Some(e),
-                        }
-                    };
-                    match @err {
-                        Some(e) -> Err(e),
-                        None -> Ok(wantKeepAlive),
+                    match streamWrite(stream, formatResponseHead(resp.status, h1)) {
+                        Err(e) -> FilePostHeadIoErr(e),
+                        Ok(_) -> {
+                            let sent = cell intToI64(0);
+                            let err: Cell (Option String) = cell None;
+                            while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
+                                let rem = sendLen - @sent;
+                                let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
+                                let p = offset64(mm.ptr, offset + @sent);
+                                match streamWritePtr(stream, p, step) {
+                                    Ok(_) -> sent <- @sent + intToI64(step),
+                                    Err(e) -> err <- Some(e),
+                                }
+                            };
+                            match @err {
+                                Some(e) -> FilePostHeadIoErr(e),
+                                None -> FileWriteDone(wantKeepAlive),
+                            }
+                        },
                     }
                 }
             }
         });
         match mmapRes {
-            Ok(Ok(ka)) -> Ok(ka),
-            Ok(Err(_)) -> {
-                // File shrank before head was written: send clean 500 and close
-                let errResp = responseText(500, "static file changed during read");
-                let h0 = headersSet(errResp.headers, "content-length", "31");
-                let h1 = headersSet(h0, "connection", "close");
-                let _ = streamWrite(stream, formatResponseHead(500, h1) + "static file changed during read")?;
-                Ok(false)
-            },
-            Err(_) -> {
-                let errResp = responseText(500, "failed to map static file");
-                let h0 = headersSet(errResp.headers, "content-length", "25");
-                let h1 = headersSet(h0, "connection", "close");
-                let _ = streamWrite(stream, formatResponseHead(500, h1) + "failed to map static file")?;
-                Ok(false)
-            },
+            Ok(FileWriteDone(ka)) -> Ok(ka),
+            Ok(FilePostHeadIoErr(e)) ->
+                // Headers already went out on the wire: terminate connection cleanly without a 2nd status line.
+                Err(e),
+            Ok(FilePreHeadErr(_)) -> writeInternalError500(stream, reqMethod, "static file changed during read"),
+            Err(_) -> writeInternalError500(stream, reqMethod, "failed to map static file"),
         }
     }
 }
@@ -1146,14 +1283,14 @@ def runWsUpgrade(
     };
     let head = formatResponseHead(101, h4);
     let _ = streamWrite(stream, head)?;
-    let wsConn = WsConn(stream);
     let wsState = wsRecvStateNew();
     let uconn = UpgradeConn {
-        recv: () -> wsServerRecvMessage(stream, wsConn, wsState),
-        sendText: txt -> wsSendText(wsConn, txt),
-        sendPing: p -> wsSendPing(wsConn, p),
-        sendPong: p -> wsSendPong(wsConn, p),
-        sendClose: (code, reason) -> wsSendClose(wsConn, code, reason),
+        recv: () -> wsServerRecvMessage(stream, wsState),
+        sendText: txt -> wsSendFrameRaw(stream, 1, stringToImmBytes(txt)),
+        sendBinary: bs -> wsSendFrameRaw(stream, 2, bs),
+        sendPing: bs -> wsSendFrameRaw(stream, 9, bs),
+        sendPong: bs -> wsSendFrameRaw(stream, 10, bs),
+        sendClose: (code, reason) -> wsSendCloseRaw(stream, code, reason),
         // Connection close is owned exclusively by the server loop to prevent double-close.
         close: () -> (),
     };
@@ -1161,9 +1298,28 @@ def runWsUpgrade(
     Ok(())
 }
 
+def writeInternalError500(
+    stream,
+    reqMethod: Method,
+    msg: String,
+): (ByteStream s) => (s, Method, String) -> Result Bool String = {
+    let h0 = headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8");
+    let h1 = headersSet(h0, "content-length", intToStr(strLen(msg)));
+    let h2 = headersSet(h1, "connection", "close");
+    let _ = streamWrite(stream, formatResponseHead(500, h2))?;
+    if (reqMethod != Head) {
+        let _ = streamWrite(stream, msg)?;
+        Ok(false)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Outermost HTTP/1.x response serializer:
 /// - Validates all outgoing header names & values before writing any byte
-/// - Applies `finalizeResponseForMethod` (suppresses bodies for HEAD and 204/205/304/1xx)
+/// - Isolates `101` / `1xx` statuses strictly to valid `BodyUpgrade` responses
+/// - Applies `finalizeResponseForMethod` (suppresses bodies for HEAD and 204/205/304)
+/// - Emits `Content-Length: 0` for `205 Reset Content` (RFC 9112 §6.3) so keep-alive never hangs
 /// - Enforces single consistent framing (no conflicting Content-Length + Transfer-Encoding)
 /// - Uses close-delimited streaming (not chunked) for HTTP/1.0 clients
 def writeResponse(
@@ -1174,33 +1330,21 @@ def writeResponse(
     wantKeepAlive: Bool,
 ): (ByteStream s, Send s) => (s, Method, Int, Response, Bool) -> Result Bool String = {
     if (!validateOutgoingHeaders(rawResp.headers)) {
-        let msg = "invalid outgoing response header";
-        let h0 = headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8");
-        let h1 = headersSet(h0, "content-length", intToStr(strLen(msg)));
-        let h2 = headersSet(h1, "connection", "close");
-        let _ = streamWrite(stream, formatResponseHead(500, h2))?;
-        if (reqMethod != Head) {
-            let _ = streamWrite(stream, msg)?;
-            Ok(false)
-        } else {
-            Ok(false)
-        }
+        writeInternalError500(stream, reqMethod, "invalid outgoing response header")
     } else {
         let resp = finalizeResponseForMethod(reqMethod, rawResp);
         match resp.body {
             BodyUpgrade { acceptKey, protocol, onUpgrade } -> {
                 if (resp.status != 101) {
-                    let msg = "BodyUpgrade requires 101 Switching Protocols";
-                    let h0 = headersSet(headersEmpty(), "content-type", "text/plain; charset=utf-8");
-                    let h1 = headersSet(h0, "content-length", intToStr(strLen(msg)));
-                    let h2 = headersSet(h1, "connection", "close");
-                    let _ = streamWrite(stream, formatResponseHead(500, h2) + msg)?;
-                    Ok(false)
+                    writeInternalError500(stream, reqMethod, "BodyUpgrade requires 101 Switching Protocols")
                 } else {
                     let _ = runWsUpgrade(stream, resp, acceptKey, protocol, onUpgrade)?;
                     Ok(false)
                 }
             },
+            _ if (resp.status >= 100 && resp.status < 200) ->
+                // RFC 9112 §6.3: 101 and other 1xx interim statuses cannot be sent as normal final responses
+                writeInternalError500(stream, reqMethod, "1xx interim status requires protocol upgrade path"),
             BodyStream { nextChunk } -> {
                 let h0 = headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding");
                 if (versionMinor == 1) {
@@ -1257,8 +1401,10 @@ def writeResponse(
             },
             BodyEmpty -> {
                 let hClean = headersRemove(resp.headers, "transfer-encoding");
-                let h0 = if (isBodylessStatus(resp.status)) {
+                let h0 = if (isNoContentLengthStatus(resp.status)) {
                     headersRemove(hClean, "content-length")
+                } else if (resp.status == 205) {
+                    headersSet(hClean, "content-length", "0")
                 } else if (reqMethod == Head) {
                     hClean
                 } else {
@@ -1287,7 +1433,7 @@ def writeResponse(
                 Ok(wantKeepAlive)
             },
             BodyFile { path, offset, length } ->
-                writeFileResponseAtomic(stream, resp, path, offset, length, wantKeepAlive),
+                writeFileResponseAtomic(stream, reqMethod, resp, path, offset, length, wantKeepAlive),
         }
     }
 }
@@ -1392,14 +1538,22 @@ def shouldKeepAlive(
         false
     } else if (headerHasToken(respHeaders, "connection", "close")) {
         false
+    } else if (headerHasToken(reqHeaders, "connection", "close")) {
+        // RFC 9112 §9.3: explicit `Connection: close` takes precedence on BOTH HTTP/1.1 and HTTP/1.0
+        false
     } else if (versionMinor == 1) {
-        !headerHasToken(reqHeaders, "connection", "close")
+        true
     } else {
         headerHasToken(reqHeaders, "connection", "keep-alive")
     }
 
 def protoErrorResponse(err: ProtoError): Response =
     responseText(err.status, err.message)
+
+/// Recognize an early `HEAD` method from a raw request head block even when subsequent header
+/// validation fails, so error responses to `HEAD` requests never emit a message body.
+def detectMethodFromRawHead(headBlock: String): Method =
+    if (strStartsWith(headBlock, "HEAD ")) Head else Get
 
 def bytesContainNul(bs: ImmArray Int): Bool = {
     let n = immArrayLen(bs);
@@ -1419,12 +1573,13 @@ def serveStreamLoop(
     dispatch: (Request) -> Response,
     cfg: ServerConfig,
     isStopping: () -> Bool,
+    isCancelled: () -> Bool,
     setReadTimeout: (Int) -> Void,
-): (ByteStream s, Send s) => (s, (Request) -> Response, ServerConfig, () -> Bool, (Int) -> Void) -> Void = {
+): (ByteStream s, Send s) => (s, (Request) -> Response, ServerConfig, () -> Bool, () -> Bool, (Int) -> Void) -> Void = {
     let reader = bufReaderNew();
     let reqCount = cell 0;
     let alive = cell true;
-    while (@alive && @reqCount < cfg.maxRequestsPerConn) {
+    while (@alive && !isCancelled() && @reqCount < cfg.maxRequestsPerConn) {
         if (@reqCount == 0) {
             setReadTimeout(cfg.readTimeoutMs)
         } else {
@@ -1433,28 +1588,54 @@ def serveStreamLoop(
         match readRequestHeadBlock(stream, reader, cfg.maxHeaderBytes) {
             HeadEof -> alive <- false,
             HeadError(pe) -> {
-                let _ = writeResponse(stream, Get, 1, protoErrorResponse(pe), false);
+                if (!isCancelled()) {
+                    let _ = writeResponse(stream, Get, 1, protoErrorResponse(pe), false);
+                    ()
+                } else ();
                 alive <- false
             },
             HeadReady(headBlock) -> {
                 setReadTimeout(cfg.readTimeoutMs);
                 match parseRequestHead(headBlock, cfg.maxHeaderCount, cfg.maxBodyBytes) {
                     Err(pe) -> {
-                        let _ = writeResponse(stream, Get, 1, protoErrorResponse(pe), false);
+                        if (!isCancelled()) {
+                            let earlyMethod = detectMethodFromRawHead(headBlock);
+                            let _ = writeResponse(stream, earlyMethod, 1, protoErrorResponse(pe), false);
+                            ()
+                        } else ();
                         alive <- false
                     },
                     Ok((reqLine, rawHdrs, framing)) -> {
                         let method = methodFromString(reqLine.method);
                         let hdrs = rawHeadersToHeaders(rawHdrs);
                         let expectState = checkExpectHeader(hdrs);
-                        if (expectState < 0) {
-                            let _ = writeResponse(
-                                stream,
-                                method,
-                                reqLine.versionMinor,
-                                responseText(417, "Expectation Failed"),
-                                false,
-                            );
+                        let exceedsHardBuf = match framing {
+                            FramingContentLength(cl64) -> cl64 > maxSafeAllocBytes64(),
+                            _ -> false,
+                        };
+                        if (exceedsHardBuf) {
+                            if (!isCancelled()) {
+                                let _ = writeResponse(
+                                    stream,
+                                    method,
+                                    reqLine.versionMinor,
+                                    responseText(413, "body exceeds maximum buffer limit"),
+                                    false,
+                                );
+                                ()
+                            } else ();
+                            alive <- false
+                        } else if (expectState < 0) {
+                            if (!isCancelled()) {
+                                let _ = writeResponse(
+                                    stream,
+                                    method,
+                                    reqLine.versionMinor,
+                                    responseText(417, "Expectation Failed"),
+                                    false,
+                                );
+                                ()
+                            } else ();
                             alive <- false
                         } else {
                             // Send 100 Continue before blocking to read request body (RFC 9110 §10.1.1)
@@ -1463,26 +1644,26 @@ def serveStreamLoop(
                                 && reqLine.versionMinor == 1
                                 && match framing { FramingEmpty -> false, _ -> true }
                             ) {
-                                match streamWrite(stream, "HTTP/1.1 100 Continue\r\n\r\n") {
-                                    Ok(_) -> true,
-                                    Err(_) -> false,
+                                if (isCancelled()) {
+                                    false
+                                } else {
+                                    match streamWrite(stream, "HTTP/1.1 100 Continue\r\n\r\n") {
+                                        Ok(_) -> true,
+                                        Err(_) -> false,
+                                    }
                                 }
                             } else {
                                 true
                             };
-                            if (!expectOk) {
+                            if (!expectOk || isCancelled()) {
                                 alive <- false
                             } else {
                                 let bodyRes: Result (Option (ImmArray Int)) ProtoError = match framing {
                                     FramingEmpty -> Ok(None),
                                     FramingContentLength(cl64) ->
-                                        if (cl64 > maxSafeAllocBytes64()) {
-                                            Err(ProtoError { status: 413, message: "body exceeds maximum buffer limit" })
-                                        } else {
-                                            match readExactBodyBytes(stream, reader, i64ToInt(cl64)) {
-                                                Ok(bs) -> Ok(Some(bs)),
-                                                Err(e) -> Err(e),
-                                            }
+                                        match readExactBodyBytes(stream, reader, i64ToInt(cl64)) {
+                                            Ok(bs) -> Ok(Some(bs)),
+                                            Err(e) -> Err(e),
                                         },
                                     FramingChunked -> match readChunkedBodyBytes(stream, reader, cfg.maxBodyBytes) {
                                         Ok(bs) -> Ok(Some(bs)),
@@ -1491,13 +1672,16 @@ def serveStreamLoop(
                                 };
                                 match bodyRes {
                                     Err(pe) -> {
-                                        let _ = writeResponse(
-                                            stream,
-                                            method,
-                                            reqLine.versionMinor,
-                                            protoErrorResponse(pe),
-                                            false,
-                                        );
+                                        if (!isCancelled()) {
+                                            let _ = writeResponse(
+                                                stream,
+                                                method,
+                                                reqLine.versionMinor,
+                                                protoErrorResponse(pe),
+                                                false,
+                                            );
+                                            ()
+                                        } else ();
                                         alive <- false
                                     },
                                     Ok(bodyOpt) -> {
@@ -1525,20 +1709,25 @@ def serveStreamLoop(
                                             },
                                         };
                                         let resp = dispatch(req);
-                                        let isLastReq = @reqCount + 1 >= cfg.maxRequestsPerConn;
-                                        let keepAlive = shouldKeepAlive(
-                                            reqLine.versionMinor,
-                                            hdrs,
-                                            resp.headers,
-                                            isStopping(),
-                                            isLastReq,
-                                        );
-                                        match writeResponse(stream, method, reqLine.versionMinor, resp, keepAlive) {
-                                            Ok(stillAlive) -> {
-                                                reqCount <- @reqCount + 1;
-                                                alive <- stillAlive
-                                            },
-                                            Err(_) -> alive <- false,
+                                        if (isCancelled()) {
+                                            // Shutdown grace period expired while handler ran: skip writing response.
+                                            alive <- false
+                                        } else {
+                                            let isLastReq = @reqCount + 1 >= cfg.maxRequestsPerConn;
+                                            let keepAlive = shouldKeepAlive(
+                                                reqLine.versionMinor,
+                                                hdrs,
+                                                resp.headers,
+                                                isStopping(),
+                                                isLastReq,
+                                            );
+                                            match writeResponse(stream, method, reqLine.versionMinor, resp, keepAlive) {
+                                                Ok(stillAlive) -> {
+                                                    reqCount <- @reqCount + 1;
+                                                    alive <- stillAlive
+                                                },
+                                                Err(_) -> alive <- false,
+                                            }
                                         }
                                     },
                                 }
@@ -1559,7 +1748,7 @@ pub def (ByteStream s, Send s, Service svc Request Response) => serveStreamWithH
     isStopping: () -> Bool,
     setReadTimeout: (Int) -> Void,
 ): Void =
-    serveStreamLoop(stream, req -> call(svc, req), cfg, isStopping, setReadTimeout)
+    serveStreamLoop(stream, req -> call(svc, req), cfg, isStopping, () -> false, setReadTimeout)
 
 /// Serve a single generic `ByteStream` connection until EOF, error, or protocol close.
 pub def (ByteStream s, Send s, Service svc Request Response) => serveStream(
@@ -1567,8 +1756,10 @@ pub def (ByteStream s, Send s, Service svc Request Response) => serveStream(
     svc: svc,
     cfg: ServerConfig,
 ): Void =
-    serveStreamLoop(stream, req -> call(svc, req), cfg, () -> false, _ -> ())
+    serveStreamLoop(stream, req -> call(svc, req), cfg, () -> false, () -> false, _ -> ())
 
+/// Sole-owner worker handler for an accepted & pre-registered `ActiveConn`.
+/// Always unregisters `ac.id` and closes `ac.stream` exactly once upon exit.
 def handleTcpConnection(
     ac: ActiveConn,
     activeReg: MVar (List ActiveConn),
@@ -1577,22 +1768,29 @@ def handleTcpConnection(
     stoppedFlag: AtomicInt,
 ): Void = {
     let stream = ac.stream;
-    registerActiveConn(activeReg, ac);
-    let _ = tcpSetNoDelay(stream, true);
-    let _ = tcpSetWriteTimeout(stream, cfg.writeTimeoutMs);
-    let _ = tcpSetReadTimeout(stream, cfg.readTimeoutMs);
-    serveStreamLoop(
-        stream,
-        dispatch,
-        cfg,
-        () -> atomicLoad(stoppedFlag) != 0,
-        ms -> {
-            let _ = tcpSetReadTimeout(stream, ms);
-            ()
-        },
-    );
+    if (atomicLoad(ac.cancelled) == 0) {
+        let _ = tcpSetNoDelay(stream, true);
+        let _ = tcpSetWriteTimeout(stream, cfg.writeTimeoutMs);
+        let _ = tcpSetReadTimeout(stream, cfg.readTimeoutMs);
+        serveStreamLoop(
+            stream,
+            dispatch,
+            cfg,
+            () -> atomicLoad(stoppedFlag) != 0,
+            () -> atomicLoad(ac.cancelled) != 0,
+            ms -> {
+                let _ = tcpSetReadTimeout(stream, ms);
+                ()
+            },
+        )
+    } else ();
     unregisterActiveConn(activeReg, ac.id);
-    closeActiveConnOnce(ac, false)
+    if (atomicLoad(ac.cancelled) == 0) {
+        let _ = tcpShutdown(stream, ShutdownWrite);
+        ()
+    } else ();
+    // Sole owner close: no other thread ever calls tcpClose on ac.stream.
+    tcpClose(stream)
 }
 
 // ============================================================================
@@ -1655,6 +1853,8 @@ def runAcceptLoop(
     listenerClosed: AtomicInt,
     activeConns: AtomicInt,
     activeReg: MVar (List ActiveConn),
+    shutdownDeadlineMs: MVar Int64,
+    doneChanOpt: Option (Chan ShutdownStatus),
 ): ShutdownStatus = {
     let maxC = if (cfg.maxConns > 0) cfg.maxConns else 1;
     let wCount = if (cfg.ioWorkers > 0) {
@@ -1689,37 +1889,40 @@ def runAcceptLoop(
                         tcpClose(stream)
                     } else {
                         let cid = atomicAdd(nextConnId, 1);
-                        let ac = ActiveConn { id: cid, stream: stream, closed: atomicNew(0) };
+                        let ac = ActiveConn { id: cid, stream: stream, cancelled: atomicNew(0) };
+                        // Register BEFORE enqueuing so queued connections are also visible to shutdown cancellation
+                        registerActiveConn(activeReg, ac);
                         let sent = chanSend(connChan, ac);
                         if (!sent) {
+                            unregisterActiveConn(activeReg, cid);
                             let _ = atomicAdd(activeConns, -1);
-                            closeActiveConnOnce(ac, false)
+                            let _ = tcpShutdown(stream, ShutdownWrite);
+                            tcpClose(stream)
                         } else ()
                     }
                 },
         }
     };
 
-    // Bounded graceful shutdown: stop accepting, close work queue, drain within shutdownGraceMs.
+    // Bounded graceful shutdown sharing ONE single deadline with stopServerGraceful.
     chanClose(connChan);
     closeListenerOnce(listenerClosed, listener);
     let graceMs = if (cfg.shutdownGraceMs > 0) cfg.shutdownGraceMs else 1000;
-    let deadline = monotonicMs() + intToI64(graceMs);
+    let sharedDl = mvarTake(shutdownDeadlineMs);
+    mvarPut(shutdownDeadlineMs, sharedDl);
+    let deadline = if (sharedDl > intToI64(0)) sharedDl else monotonicMs() + intToI64(graceMs);
+
     while (atomicLoad(activeConns) > 0 && monotonicMs() < deadline) {
-        sleepMs(5)
+        sleepMs(2)
     };
     if (atomicLoad(activeConns) > 0) {
-        // Proactively shut down & close all stalled active connections to wake blocked socket I/O
-        forceCloseAllActiveConns(activeReg);
-        let wakeDeadline = monotonicMs() + intToI64(50);
-        while (atomicLoad(activeConns) > 0 && monotonicMs() < wakeDeadline) {
-            sleepMs(5)
-        }
+        // Request cancellation & wake blocked I/O (ShutdownBoth only — NEVER concurrent tcpClose!)
+        cancelAllActiveConns(activeReg)
     } else ();
 
     let drained = cell 0;
-    let drainDeadline = monotonicMs() + intToI64(50);
-    while (@drained < wCount && monotonicMs() < drainDeadline) {
+    let drainLimit = if (atomicLoad(activeConns) == 0) deadline + intToI64(50) else deadline;
+    while (@drained < wCount && monotonicMs() <= drainLimit) {
         match chanTryRecv(workerDone) {
             Some(_) -> drained <- @drained + 1,
             None -> sleepMs(2),
@@ -1727,10 +1930,33 @@ def runAcceptLoop(
     };
     if (@drained == wCount && atomicLoad(activeConns) == 0) {
         stopActors(workers);
+        match doneChanOpt {
+            Some(ch) -> {
+                let _ = chanSend(ch, ShutdownClean);
+                ()
+            },
+            None -> (),
+        };
         ShutdownClean
     } else {
         let rem = atomicLoad(activeConns);
-        ShutdownTimedOut { remainingConns: if (rem > 0) rem else (wCount - @drained) }
+        let status = ShutdownTimedOut { remainingConns: if (rem > 0) rem else (wCount - @drained) };
+        // Report ShutdownTimedOut immediately right on deadline, then reap remaining workers in background.
+        match doneChanOpt {
+            Some(ch) -> {
+                let _ = chanSend(ch, status);
+                ()
+            },
+            None -> (),
+        };
+        while (@drained < wCount) {
+            match chanRecv(workerDone) {
+                Some(_) -> drained <- @drained + 1,
+                None -> drained <- wCount,
+            }
+        };
+        stopActors(workers);
+        status
     }
 }
 
@@ -1746,6 +1972,7 @@ pub def (Service svc Request Response, Send svc) => startServer(
     let listenerClosed = atomicNew(0);
     let activeConns = atomicNew(0);
     let activeReg: MVar (List ActiveConn) = mvarNew(Nil);
+    let shutdownDeadlineMs: MVar Int64 = mvarNew(intToI64(0));
     let shutdownHandle = ShutdownHandle {
         stopped: stoppedFlag,
         listenerClosed: listenerClosed,
@@ -1756,7 +1983,7 @@ pub def (Service svc Request Response, Send svc) => startServer(
     let doneChan: Chan ShutdownStatus = chanNew(1);
     let acceptActor: Actor Void = actorSpawn(() -> ());
     actorSend(acceptActor, _ -> {
-        let status = runAcceptLoop(
+        let _ = runAcceptLoop(
             listener,
             req -> call(svc, req),
             cfg,
@@ -1764,14 +1991,16 @@ pub def (Service svc Request Response, Send svc) => startServer(
             listenerClosed,
             activeConns,
             activeReg,
+            shutdownDeadlineMs,
+            Some(doneChan),
         );
-        let _ = chanSend(doneChan, status);
         ()
     });
     Ok(RunningServer {
         port: boundPort,
         shutdown: shutdownHandle,
         shutdownGraceMs: cfg.shutdownGraceMs,
+        shutdownDeadlineMs: shutdownDeadlineMs,
         activeConns: activeConns,
         activeReg: activeReg,
         doneChan: doneChan,
@@ -1789,6 +2018,7 @@ pub def (Service svc Request Response, Send svc) => serve(
     let listenerClosed = atomicNew(0);
     let activeConns = atomicNew(0);
     let activeReg: MVar (List ActiveConn) = mvarNew(Nil);
+    let shutdownDeadlineMs: MVar Int64 = mvarNew(intToI64(0));
     let _ = runAcceptLoop(
         listener,
         req -> call(svc, req),
@@ -1797,6 +2027,8 @@ pub def (Service svc Request Response, Send svc) => serve(
         listenerClosed,
         activeConns,
         activeReg,
+        shutdownDeadlineMs,
+        None,
     );
     Ok(())
 }
@@ -1807,23 +2039,27 @@ pub def (Service svc Request Response, Send svc) => serve(
 
 extern ptr def c_realpath(fp: Ptr, path: ScopedPtr, resolved: ScopedPtr): Option Ptr
 
+/// Fail-closed POSIX `realpath` resolver: returns `None` if `realpath` symbol is unavailable
+/// or the path cannot be canonicalized (NEVER falls back silently to unchecked raw paths).
 def resolveRealPath(p: String): Option String =
     match dlSymDefault("realpath") {
-        None -> Some(p),
+        None -> None,
         Some(fp) -> withStr(p, sp -> withStack(4096, outBuf -> match c_realpath(fp, sp, outBuf) {
             None -> None,
             Some(resPtr) -> ptrToStrOpt(Some(resPtr)),
         })),
     }
 
-def isPathContainedInRoot(rootDir: String, candidatePath: String): Bool =
+/// Verify `candidatePath` canonicalizes strictly inside `rootDir`, returning `Some(canonicalPath)`.
+def resolveContainedRealPath(rootDir: String, candidatePath: String): Option String =
     match (resolveRealPath(rootDir), resolveRealPath(candidatePath)) {
         (Some(realRootRaw), Some(realCand)) -> {
             let realRoot = if (strLen(realRootRaw) > 0) trimTrailingSlashes(realRootRaw) else realRootRaw;
-            if (realRoot == "/") strStartsWith(realCand, "/")
-            else realCand == realRoot || strStartsWith(realCand, realRoot + "/")
+            let contained = if (realRoot == "/") strStartsWith(realCand, "/")
+                else realCand == realRoot || strStartsWith(realCand, realRoot + "/");
+            if (contained) Some(realCand) else None
         },
-        _ -> false,
+        _ -> None,
     }
 
 /// Infer a canonical MIME `Content-Type` from a file path extension.
@@ -1940,6 +2176,8 @@ def stripWeakPrefix(tag: String): String = {
 }
 
 /// RFC 9110 §13.1.2 `If-None-Match` evaluation using weak comparison across all listed entity-tags.
+/// Per RFC 9110 §8.8.3, `opaque-tag = DQUOTE *etagc DQUOTE` treats `\` as an ordinary character
+/// (NOT an escape), so quotes toggle strictly on `"` (`0x22`).
 def ifNoneMatchMatches(hdrs: Headers, currentEtag: String): Bool = {
     let curOpaque = stripWeakPrefix(currentEtag);
     let lines = headersGetAll(hdrs, "if-none-match");
@@ -1955,15 +2193,9 @@ def ifNoneMatchMatches(hdrs: Headers, currentEtag: String): Bool = {
                 while (@i < n && !@matched) {
                     let start = @i;
                     let inQuote = cell false;
-                    let esc = cell false;
                     let j = cell start;
                     while (@j < n && (@inQuote || strByteAt(line, @j) != 44)) {
-                        let b = strByteAt(line, @j);
-                        if (@esc) {
-                            esc <- false
-                        } else if (b == 92 && @inQuote) {
-                            esc <- true
-                        } else if (b == 34) {
+                        if (strByteAt(line, @j) == 34) {
                             inQuote <- !@inQuote
                         } else ();
                         j <- @j + 1
@@ -1989,116 +2221,367 @@ def ifRangeAllowsPartial(hdrs: Headers, currentStrongEtag: String): Bool =
         Some(raw) -> {
             let val = trimOws(raw);
             // Must be a strong ETag (starts with '"' and NOT 'W/') and match identically
-            strLen(val) >= 2 && strByteAt(val, 0) == 34 && val == currentStrongEtag
+            strLen(val) >= 2 && strByteAt(val, 0) == 34 && strByteAt(currentStrongEtag, 0) == 34 && val == currentStrongEtag
         },
     }
 
-/// Serve a static file strictly inside `rootDir` using:
-/// - Z3-verified `resolveStaticPath` lexical traversal guard
-/// - POSIX `realpath` symlink root containment check
-/// - Strong `ETag` + weak-comparison `If-None-Match` (`304`)
-/// - RFC 9110 §13.1.5 `If-Range` check before `Range` (`206` / `416` / ignore unknown unit)
-/// - Zero-copy atomic `BodyFile` (`withMmap` opened before writing HTTP status/length)
-pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String, parts: RequestParts): Response =
+/// Maximum static file size (16 MiB) for single-mmap content-hashed strong ETag + snapshot serving.
+/// Files larger than this threshold stream via `BodyFile` with a weak ETag (`W/"..."`).
+def staticSingleMmapMaxBytes64(): Int64 = 16777216i64
+
+def rotr32(x: Int, n: Int): Int = (x >>> n) | (x << (32 - n))
+
+def u32ToHex8(v: Int): String = {
+    let digits = "0123456789abcdef";
+    let out = bufNew();
+    let shift = cell 28;
+    while (@shift >= 0) {
+        bufPushByte(out, strByteAt(digits, (v >>> @shift) & 15));
+        shift <- @shift - 4
+    };
+    bufToString(out)
+}
+
+/// 100% `Send`-safe FIPS 180-4 SHA-256 over `ImmArray Int` using only function-local arrays
+/// (avoids `std.sha256`'s module-level mutable constant array so static routes stay `Send`).
+def staticSha256Hex(bs: ImmArray Int): String = {
+    let k = arrayNew(64, 0);
+    arraySet(k, 0, 0x428a2f98); arraySet(k, 1, 0x71374491); arraySet(k, 2, 0xb5c0fbcf); arraySet(k, 3, 0xe9b5dba5);
+    arraySet(k, 4, 0x3956c25b); arraySet(k, 5, 0x59f111f1); arraySet(k, 6, 0x923f82a4); arraySet(k, 7, 0xab1c5ed5);
+    arraySet(k, 8, 0xd807aa98); arraySet(k, 9, 0x12835b01); arraySet(k, 10, 0x243185be); arraySet(k, 11, 0x550c7dc3);
+    arraySet(k, 12, 0x72be5d74); arraySet(k, 13, 0x80deb1fe); arraySet(k, 14, 0x9bdc06a7); arraySet(k, 15, 0xc19bf174);
+    arraySet(k, 16, 0xe49b69c1); arraySet(k, 17, 0xefbe4786); arraySet(k, 18, 0x0fc19dc6); arraySet(k, 19, 0x240ca1cc);
+    arraySet(k, 20, 0x2de92c6f); arraySet(k, 21, 0x4a7484aa); arraySet(k, 22, 0x5cb0a9dc); arraySet(k, 23, 0x76f988da);
+    arraySet(k, 24, 0x983e5152); arraySet(k, 25, 0xa831c66d); arraySet(k, 26, 0xb00327c8); arraySet(k, 27, 0xbf597fc7);
+    arraySet(k, 28, 0xc6e00bf3); arraySet(k, 29, 0xd5a79147); arraySet(k, 30, 0x06ca6351); arraySet(k, 31, 0x14292967);
+    arraySet(k, 32, 0x27b70a85); arraySet(k, 33, 0x2e1b2138); arraySet(k, 34, 0x4d2c6dfc); arraySet(k, 35, 0x53380d13);
+    arraySet(k, 36, 0x650a7354); arraySet(k, 37, 0x766a0abb); arraySet(k, 38, 0x81c2c92e); arraySet(k, 39, 0x92722c85);
+    arraySet(k, 40, 0xa2bfe8a1); arraySet(k, 41, 0xa81a664b); arraySet(k, 42, 0xc24b8b70); arraySet(k, 43, 0xc76c51a3);
+    arraySet(k, 44, 0xd192e819); arraySet(k, 45, 0xd6990624); arraySet(k, 46, 0xf40e3585); arraySet(k, 47, 0x106aa070);
+    arraySet(k, 48, 0x19a4c116); arraySet(k, 49, 0x1e376c08); arraySet(k, 50, 0x2748774c); arraySet(k, 51, 0x34b0bcb5);
+    arraySet(k, 52, 0x391c0cb3); arraySet(k, 53, 0x4ed8aa4a); arraySet(k, 54, 0x5b9cca4f); arraySet(k, 55, 0x682e6ff3);
+    arraySet(k, 56, 0x748f82ee); arraySet(k, 57, 0x78a5636f); arraySet(k, 58, 0x84c87814); arraySet(k, 59, 0x8cc70208);
+    arraySet(k, 60, 0x90befffa); arraySet(k, 61, 0xa4506ceb); arraySet(k, 62, 0xbef9a3f7); arraySet(k, 63, 0xc67178f2);
+
+    let h = arrayNew(8, 0);
+    arraySet(h, 0, 0x6a09e667); arraySet(h, 1, 0xbb67ae85); arraySet(h, 2, 0x3c6ef372); arraySet(h, 3, 0xa54ff53a);
+    arraySet(h, 4, 0x510e527f); arraySet(h, 5, 0x9b05688c); arraySet(h, 6, 0x1f83d9ab); arraySet(h, 7, 0x5be0cd19);
+
+    let w = arrayNew(64, 0);
+    let block = arrayNew(64, 0);
+    let n = immArrayLen(bs);
+    let bitLen64 = intToI64(n) * intToI64(8);
+    let totalPadded = ((n + 9 + 63) / 64) * 64;
+    let off = cell 0;
+    while (@off < totalPadded) {
+        let base = @off;
+        let bi = cell 0;
+        while (@bi < 64) {
+            let pos = base + @bi;
+            let bVal = if (pos < n) {
+                immArrayGet(bs, pos) & 255
+            } else if (pos == n) {
+                0x80
+            } else if (pos >= totalPadded - 8) {
+                let shift = (totalPadded - 1 - pos) * 8;
+                i64ToInt((bitLen64 >>> shift) & 255i64)
+            } else {
+                0
+            };
+            arraySet(block, @bi, bVal);
+            bi <- @bi + 1
+        };
+        let wi = cell 0;
+        while (@wi < 16) {
+            let bOff = @wi * 4;
+            let word = (arrayGet(block, bOff) << 24)
+                | (arrayGet(block, bOff + 1) << 16)
+                | (arrayGet(block, bOff + 2) << 8)
+                | arrayGet(block, bOff + 3);
+            arraySet(w, @wi, word);
+            wi <- @wi + 1
+        };
+        while (@wi < 64) {
+            let idx = @wi;
+            let w15 = arrayGet(w, idx - 15);
+            let w2 = arrayGet(w, idx - 2);
+            let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
+            let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
+            arraySet(w, idx, arrayGet(w, idx - 16) + s0 + arrayGet(w, idx - 7) + s1);
+            wi <- idx + 1
+        };
+        let a = cell arrayGet(h, 0);
+        let b = cell arrayGet(h, 1);
+        let c = cell arrayGet(h, 2);
+        let d = cell arrayGet(h, 3);
+        let e = cell arrayGet(h, 4);
+        let f = cell arrayGet(h, 5);
+        let g = cell arrayGet(h, 6);
+        let hh = cell arrayGet(h, 7);
+        let r = cell 0;
+        while (@r < 64) {
+            let ri = @r;
+            let s1 = rotr32(@e, 6) ^ rotr32(@e, 11) ^ rotr32(@e, 25);
+            let ch = (@e & @f) ^ ((~@e) & @g);
+            let t1 = @hh + s1 + ch + arrayGet(k, ri) + arrayGet(w, ri);
+            let s0 = rotr32(@a, 2) ^ rotr32(@a, 13) ^ rotr32(@a, 22);
+            let maj = (@a & @b) ^ (@a & @c) ^ (@b & @c);
+            let t2 = s0 + maj;
+            hh <- @g;
+            g <- @f;
+            f <- @e;
+            e <- @d + t1;
+            d <- @c;
+            c <- @b;
+            b <- @a;
+            a <- t1 + t2;
+            r <- ri + 1
+        };
+        arraySet(h, 0, arrayGet(h, 0) + @a);
+        arraySet(h, 1, arrayGet(h, 1) + @b);
+        arraySet(h, 2, arrayGet(h, 2) + @c);
+        arraySet(h, 3, arrayGet(h, 3) + @d);
+        arraySet(h, 4, arrayGet(h, 4) + @e);
+        arraySet(h, 5, arrayGet(h, 5) + @f);
+        arraySet(h, 6, arrayGet(h, 6) + @g);
+        arraySet(h, 7, arrayGet(h, 7) + @hh);
+        off <- base + 64
+    };
+    let out = bufNew();
+    let hi = cell 0;
+    while (@hi < 8) {
+        bufPushStr(out, u32ToHex8(arrayGet(h, @hi)));
+        hi <- @hi + 1
+    };
+    bufToString(out)
+}
+
+def mmapReadImmBytes(mm: Mmap, offset: Int64, length: Int): ImmArray Int = {
+    let arr = arrayNew(length, 0);
+    let base = offset64(mm.ptr, offset);
+    let i = cell 0;
+    while (@i < length) {
+        arraySet(arr, @i, ptrByteAt(base, @i) & 255);
+        i <- @i + 1
+    };
+    arrayFreeze(arr)
+}
+
+data StaticBodySource {
+    StaticEmpty,
+    StaticMapped(ImmArray Int),
+    StaticFilePath(String),
+}
+
+data StaticEvalResult {
+    StaticEvalEmpty { status: Int, headers: Headers },
+    StaticEvalBytes { status: Int, headers: Headers, bytes: ImmArray Int },
+    StaticEvalFile { status: Int, headers: Headers, path: String, offset: Int64, length: Int64 },
+}
+
+def staticEvalFull(status: Int, headers: Headers, src: StaticBodySource, totalSz: Int64): StaticEvalResult = match src {
+    StaticEmpty -> StaticEvalEmpty { status: status, headers: headers },
+    StaticMapped(fullBytes) -> StaticEvalBytes { status: status, headers: headers, bytes: fullBytes },
+    StaticFilePath(realPath) -> StaticEvalFile { status: status, headers: headers, path: realPath, offset: intToI64(0), length: totalSz },
+}
+
+def staticEvalSlice(status: Int, headers: Headers, src: StaticBodySource, start: Int64, partLen: Int64): StaticEvalResult = match src {
+    StaticEmpty -> StaticEvalEmpty { status: status, headers: headers },
+    StaticMapped(fullBytes) -> {
+        let sInt = i64ToInt(start);
+        let pInt = i64ToInt(partLen);
+        let sliceArr = arrayNew(pInt, 0);
+        let k = cell 0;
+        while (@k < pInt) {
+            arraySet(sliceArr, @k, immArrayGet(fullBytes, sInt + @k));
+            k <- @k + 1
+        };
+        StaticEvalBytes { status: status, headers: headers, bytes: arrayFreeze(sliceArr) }
+    },
+    StaticFilePath(realPath) -> StaticEvalFile { status: status, headers: headers, path: realPath, offset: start, length: partLen },
+}
+
+def evalStaticWithSnapshot(
+    parts: RequestParts,
+    mime: String,
+    etag: String,
+    totalSz: Int64,
+    src: StaticBodySource,
+): StaticEvalResult = {
+    let baseHdrs = headersSet(
+        headersSet(
+            headersSet(headersEmpty(), "etag", etag),
+            "accept-ranges",
+            "bytes",
+        ),
+        "content-type",
+        mime,
+    );
+    if (ifNoneMatchMatches(parts.headers, etag)) {
+        StaticEvalEmpty { status: 304, headers: baseHdrs }
+    } else if (parts.method == Head) {
+        // RFC 9110 §14.2: Range is only defined for GET; HEAD ignores Range and returns full 200 metadata.
+        StaticEvalEmpty {
+            status: 200,
+            headers: headersSet(baseHdrs, "content-length", i64ToStr(totalSz)),
+        }
+    } else if (!ifRangeAllowsPartial(parts.headers, etag)) {
+        staticEvalFull(200, headersSet(baseHdrs, "content-length", i64ToStr(totalSz)), src, totalSz)
+    } else {
+        match headersGet(parts.headers, "range") {
+            None -> staticEvalFull(200, headersSet(baseHdrs, "content-length", i64ToStr(totalSz)), src, totalSz),
+            Some(rangeHdr) -> match parseByteRange(rangeHdr, totalSz) {
+                RangeIgnore -> staticEvalFull(200, headersSet(baseHdrs, "content-length", i64ToStr(totalSz)), src, totalSz),
+                RangeUnsatisfiable -> {
+                    let h416 = headersSet(
+                        baseHdrs,
+                        "content-range",
+                        "bytes */" + i64ToStr(totalSz),
+                    );
+                    StaticEvalEmpty { status: 416, headers: h416 }
+                },
+                RangeMatched { start, endInc } -> {
+                    let partLen = endInc - start + intToI64(1);
+                    let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(totalSz);
+                    let h206 = headersSet(
+                        headersSet(baseHdrs, "content-range", cr),
+                        "content-length",
+                        i64ToStr(partLen),
+                    );
+                    staticEvalSlice(206, h206, src, start, partLen)
+                },
+            },
+        }
+    }
+}
+
+data StaticMmapSnapshot {
+    SnapEmpty,
+    SnapMapped { size: Int64, bytes: ImmArray Int, strongEtag: String },
+    SnapLarge { size: Int64 },
+}
+
+def readStaticMmapSnapshot(realPath: String): Result StaticMmapSnapshot String =
+    withMmap(realPath, (mm: Mmap) -> {
+        let mappedSz = mm.len;
+        if (mappedSz <= intToI64(0)) {
+            SnapEmpty
+        } else if (mappedSz > staticSingleMmapMaxBytes64()) {
+            SnapLarge { size: mappedSz }
+        } else {
+            let fullLen = i64ToInt(mappedSz);
+            let fullBytes = mmapReadImmBytes(mm, intToI64(0), fullLen);
+            let digest = staticSha256Hex(fullBytes);
+            SnapMapped {
+                size: mappedSz,
+                bytes: fullBytes,
+                strongEtag: "\"" + strSlice(digest, 0, 32) + "\"",
+            }
+        }
+    })
+
+def serveStaticFileEval(rootDir: String, defaultFile: String, rawRelPath: String, parts: RequestParts): Result StaticEvalResult ApiError =
     if (strLen(rootDir) == 0) {
-        intoResponse(NotFound("empty static root directory"))
+        Err(NotFound("empty static root directory"))
     } else {
         match resolveStaticPath(rootDir, rawRelPath, defaultFile) {
-            Err(msg) -> intoResponse(BadRequest(msg)),
+            Err(msg) -> Err(BadRequest(msg)),
             Ok(fullPath) ->
                 if (!fileExists(fullPath) || isDir(fullPath)) {
-                    intoResponse(NotFound("static file not found"))
-                } else if (!isPathContainedInRoot(rootDir, fullPath)) {
-                    intoResponse(Forbidden("static path escapes root directory"))
+                    Err(NotFound("static file not found"))
                 } else {
-                    let sz = match fileSize(fullPath) {
-                        Some(n) -> n,
-                        None -> intToI64(0),
-                    };
-                    let mtime = match fileMtimeMs(fullPath) {
-                        Ok(ms) -> ms,
-                        Err(_) -> intToI64(0),
-                    };
-                    let etag = "\"" + i64ToStr(sz) + "-" + i64ToStr(mtime) + "\"";
-                    let mime = guessMimeType(fullPath);
-                    let baseHdrs = headersSet(
-                        headersSet(
-                            headersSet(headersEmpty(), "etag", etag),
-                            "accept-ranges",
-                            "bytes",
-                        ),
-                        "content-type",
-                        mime,
-                    );
-                    if (ifNoneMatchMatches(parts.headers, etag)) {
-                        Response {
-                            status: 304,
-                            headers: baseHdrs,
-                            body: BodyEmpty,
-                        }
-                    } else if (!ifRangeAllowsPartial(parts.headers, etag)) {
-                        Response {
-                            status: 200,
-                            headers: headersSet(baseHdrs, "content-length", i64ToStr(sz)),
-                            body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
-                        }
-                    } else {
-                        match headersGet(parts.headers, "range") {
-                            None -> Response {
-                                status: 200,
-                                headers: headersSet(baseHdrs, "content-length", i64ToStr(sz)),
-                                body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
-                            },
-                            Some(rangeHdr) -> match parseByteRange(rangeHdr, sz) {
-                                RangeIgnore -> Response {
-                                    status: 200,
-                                    headers: headersSet(baseHdrs, "content-length", i64ToStr(sz)),
-                                    body: BodyFile { path: fullPath, offset: intToI64(0), length: sz },
-                                },
-                                RangeUnsatisfiable -> {
-                                    let h416 = headersSet(
-                                        baseHdrs,
-                                        "content-range",
-                                        "bytes */" + i64ToStr(sz),
-                                    );
-                                    Response {
-                                        status: 416,
-                                        headers: h416,
-                                        body: BodyEmpty,
+                    match resolveContainedRealPath(rootDir, fullPath) {
+                        None -> Err(Forbidden("static path escapes root directory")),
+                        Some(realPath) ->
+                            if (isDir(realPath)) {
+                                Err(NotFound("static file not found"))
+                            } else {
+                                let mime = guessMimeType(realPath);
+                                let statSz = match fileSize(realPath) {
+                                    Some(n) -> n,
+                                    None -> intToI64(-1),
+                                };
+                                if (statSz == intToI64(0)) {
+                                    let emptyHash = staticSha256Hex(arrayFreeze(arrayNew(0, 0)));
+                                    let etag = "\"" + strSlice(emptyHash, 0, 32) + "\"";
+                                    Ok(evalStaticWithSnapshot(parts, mime, etag, intToI64(0), StaticEmpty))
+                                } else if (statSz > staticSingleMmapMaxBytes64()) {
+                                    let mtime = match fileMtimeMs(realPath) {
+                                        Ok(ms) -> ms,
+                                        Err(_) -> intToI64(0),
+                                    };
+                                    let weakEtag = "W/\"" + i64ToStr(statSz) + "-" + i64ToStr(mtime) + "\"";
+                                    Ok(evalStaticWithSnapshot(parts, mime, weakEtag, statSz, StaticFilePath(realPath)))
+                                } else {
+                                    match readStaticMmapSnapshot(realPath) {
+                                        Err(_) -> Err(NotFound("failed to open static file")),
+                                        Ok(SnapEmpty) -> {
+                                            let emptyHash = staticSha256Hex(arrayFreeze(arrayNew(0, 0)));
+                                            let etag = "\"" + strSlice(emptyHash, 0, 32) + "\"";
+                                            Ok(evalStaticWithSnapshot(parts, mime, etag, intToI64(0), StaticEmpty))
+                                        },
+                                        Ok(SnapLarge { size }) -> {
+                                            let mtime = match fileMtimeMs(realPath) {
+                                                Ok(ms) -> ms,
+                                                Err(_) -> intToI64(0),
+                                            };
+                                            let weakEtag = "W/\"" + i64ToStr(size) + "-" + i64ToStr(mtime) + "\"";
+                                            Ok(evalStaticWithSnapshot(parts, mime, weakEtag, size, StaticFilePath(realPath)))
+                                        },
+                                        Ok(SnapMapped { size, bytes, strongEtag }) ->
+                                            Ok(evalStaticWithSnapshot(parts, mime, strongEtag, size, StaticMapped(bytes))),
                                     }
-                                },
-                                RangeMatched { start, endInc } -> {
-                                    let partLen = endInc - start + intToI64(1);
-                                    let cr = "bytes " + i64ToStr(start) + "-" + i64ToStr(endInc) + "/" + i64ToStr(sz);
-                                    let h206 = headersSet(
-                                        headersSet(baseHdrs, "content-range", cr),
-                                        "content-length",
-                                        i64ToStr(partLen),
-                                    );
-                                    Response {
-                                        status: 206,
-                                        headers: h206,
-                                        body: BodyFile { path: fullPath, offset: start, length: partLen },
-                                    }
-                                },
+                                }
                             },
-                        }
                     }
                 },
         }
     }
 
-def lookupPathParamByName(params: List (String, String), targetName: String): Option String = match params {
-    Nil -> None,
-    Cons((k, v), rest) -> if (k == targetName) Some(v) else lookupPathParamByName(rest, targetName),
+/// Serve a static file strictly inside `rootDir` using:
+/// - Z3-verified `resolveStaticPath` lexical traversal guard
+/// - Fail-closed POSIX `realpath` symlink root containment check
+/// - Single `withMmap` snapshot for files <= 16 MiB: SHA-256 content-digest strong `ETag`,
+///   `If-None-Match` (`304`), `HEAD` ignoring `Range` (`200`), `If-Range`, `Range` (`206`/`416`),
+///   and transmitted bytes ALL derived from the same mapped object
+/// - Streaming `BodyFile` with weak `ETag` (`W/"..."`) for files > 16 MiB (so `If-Range` never splices)
+pub def serveStaticFile(rootDir: String, defaultFile: String, rawRelPath: String, parts: RequestParts): Response =
+    match serveStaticFileEval(rootDir, defaultFile, rawRelPath, parts) {
+        Err(apiErr) -> intoResponse(apiErr),
+        Ok(StaticEvalEmpty { status, headers }) -> Response { status: status, headers: headers, body: BodyEmpty },
+        Ok(StaticEvalBytes { status, headers, bytes }) -> Response { status: status, headers: headers, body: BodyBytes(bytes) },
+        Ok(StaticEvalFile { status, headers, path, offset, length }) -> Response {
+            status: status,
+            headers: headers,
+            body: BodyFile { path: path, offset: offset, length: length },
+        },
+    }
+
+def lookupLastPathParamByName(params: List (String, String), targetName: String): Option String = {
+    let cur = cell params;
+    let found: Cell (Option String) = cell None;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons((k, v), rest) -> {
+                cur <- rest;
+                if (k == targetName) {
+                    found <- Some(v)
+                } else ()
+            },
+        }
+    };
+    @found
 }
 
-/// Convenience `Route s` mounting a static directory under `prefix` (e.g. `"/static"` or `"/:tenant/assets"`).
-/// Looks up the `*filepath` parameter by name so parent `:param` scopes work cleanly.
+/// Convenience `Route s` mounting a static directory under `prefix` (e.g. `"/static"` or `"/:filepath/assets"`).
+/// Uses an internal wildcard parameter name and last-match lookup so parent `:param` scopes
+/// (even ones named `:filepath`) never collide with the static wildcard capture.
 pub def staticDirRoute(prefix: String, rootDir: String): Route s = {
-    let pattern = if (prefix == "" || prefix == "/") "/*filepath" else prefix + "/*filepath";
+    let paramKey = "__web_static_filepath";
+    let pattern = if (prefix == "" || prefix == "/") "/*" + paramKey else prefix + "/*" + paramKey;
     get(pattern, (parts: RequestParts) -> {
-        let rawRel = match lookupPathParamByName(parts.pathParams, "filepath") {
+        let rawRel = match lookupLastPathParamByName(parts.pathParams, paramKey) {
             Some(v) -> v,
             None -> "",
         };

@@ -381,20 +381,56 @@ pub def requestWithPathParams(req: Request, params: List (String, String)): Requ
 }
 
 /// Transport-agnostic WebSocket frame passed across `UpgradeConn` (zero `sys.net` dependency).
-pub data WsFrame : Eq {
+///
+/// - `WsFrameText` holds UTF-8 validated text payload (opcode 1)
+/// - `WsFrameBinary` holds raw binary bytes (opcode 2), preserving `0x00` and non-UTF-8 octets
+/// - `WsFramePing` / `WsFramePong` hold arbitrary raw control-frame bytes (opcodes 9 / 10)
+/// - `WsFrameClose` holds close status code and UTF-8 validated reason (opcode 8)
+pub data WsFrame {
     WsFrameText(String),
-    WsFramePing(String),
-    WsFramePong(String),
+    WsFrameBinary(ImmArray Int),
+    WsFramePing(ImmArray Int),
+    WsFramePong(ImmArray Int),
     WsFrameClose(Int, String),
 }
 
-/// Transport-agnostic upgraded WebSocket connection handle (backed by `net.ws.WsConn` on native).
+def immBytesEq(a: ImmArray Int, b: ImmArray Int): Bool = {
+    let na = immArrayLen(a);
+    let nb = immArrayLen(b);
+    if (na != nb) {
+        false
+    } else {
+        let i = cell 0;
+        let eq = cell true;
+        while (@i < na && @eq) {
+            if ((immArrayGet(a, @i) & 255) != (immArrayGet(b, @i) & 255)) {
+                eq <- false
+            } else ();
+            i <- @i + 1
+        };
+        @eq
+    }
+}
+
+pub instance Eq WsFrame {
+    def (==)(a, b) = match (a, b) {
+        (WsFrameText(x), WsFrameText(y)) -> x == y,
+        (WsFrameBinary(x), WsFrameBinary(y)) -> immBytesEq(x, y),
+        (WsFramePing(x), WsFramePing(y)) -> immBytesEq(x, y),
+        (WsFramePong(x), WsFramePong(y)) -> immBytesEq(x, y),
+        (WsFrameClose(c1, r1), WsFrameClose(c2, r2)) -> c1 == c2 && r1 == r2,
+        _ -> false,
+    }
+}
+
+/// Transport-agnostic upgraded WebSocket connection handle (RFC 6455 server role on native).
 pub data UpgradeConn {
     UpgradeConn {
         recv: () -> Result WsFrame String,
         sendText: (String) -> Result Void String,
-        sendPing: (String) -> Result Void String,
-        sendPong: (String) -> Result Void String,
+        sendBinary: (ImmArray Int) -> Result Void String,
+        sendPing: (ImmArray Int) -> Result Void String,
+        sendPong: (ImmArray Int) -> Result Void String,
         sendClose: (Int, String) -> Result Void String,
         close: () -> Void,
     }
@@ -1322,25 +1358,135 @@ pub instance FromRequest s Request {
     def fromRequest(req: Request, _) = Ok(req)
 }
 
-/// Strictly decode `ImmArray Int` bytes into a UTF-8 `String`, rejecting embedded NUL (`0x00`)
-/// bytes so text/JSON extractors never silently truncate binary payloads.
-pub def decodeTextBytesStrict(bs: ImmArray Int): Result String ApiError = {
+/// Validate an `ImmArray Int` byte sequence against RFC 3629 UTF-8 grammar
+/// (rejecting bare continuation bytes, `0xC0`/`0xC1` and other overlong encodings,
+/// UTF-16 surrogates `U+D800..U+DFFF`, code points `> U+10FFFF`, `0xF5..0xFF`,
+/// and truncated multi-byte sequences).
+pub def isValidUtf8Bytes(bs: ImmArray Int): Bool = {
     let n = immArrayLen(bs);
-    let out = bufNew();
     let i = cell 0;
-    let hasNul = cell false;
-    while (@i < n && !@hasNul) {
-        let b = immArrayGet(bs, @i) & 255;
-        if (b == 0) {
-            hasNul <- true
+    let ok = cell true;
+    while (@i < n && @ok) {
+        let idx = @i;
+        let b0 = immArrayGet(bs, idx) & 255;
+        if (b0 <= 0x7F) {
+            i <- idx + 1
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (idx + 1 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                if (b1 >= 0x80 && b1 <= 0xBF) {
+                    i <- idx + 2
+                } else {
+                    ok <- false
+                }
+            }
+        } else if (b0 == 0xE0) {
+            if (idx + 2 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                let b2 = immArrayGet(bs, idx + 2) & 255;
+                if (b1 >= 0xA0 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF) {
+                    i <- idx + 3
+                } else {
+                    ok <- false
+                }
+            }
+        } else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+            if (idx + 2 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                let b2 = immArrayGet(bs, idx + 2) & 255;
+                if (b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF) {
+                    i <- idx + 3
+                } else {
+                    ok <- false
+                }
+            }
+        } else if (b0 == 0xED) {
+            if (idx + 2 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                let b2 = immArrayGet(bs, idx + 2) & 255;
+                if (b1 >= 0x80 && b1 <= 0x9F && b2 >= 0x80 && b2 <= 0xBF) {
+                    i <- idx + 3
+                } else {
+                    ok <- false
+                }
+            }
+        } else if (b0 == 0xF0) {
+            if (idx + 3 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                let b2 = immArrayGet(bs, idx + 2) & 255;
+                let b3 = immArrayGet(bs, idx + 3) & 255;
+                if (b1 >= 0x90 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) {
+                    i <- idx + 4
+                } else {
+                    ok <- false
+                }
+            }
+        } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+            if (idx + 3 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                let b2 = immArrayGet(bs, idx + 2) & 255;
+                let b3 = immArrayGet(bs, idx + 3) & 255;
+                if (b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) {
+                    i <- idx + 4
+                } else {
+                    ok <- false
+                }
+            }
+        } else if (b0 == 0xF4) {
+            if (idx + 3 >= n) {
+                ok <- false
+            } else {
+                let b1 = immArrayGet(bs, idx + 1) & 255;
+                let b2 = immArrayGet(bs, idx + 2) & 255;
+                let b3 = immArrayGet(bs, idx + 3) & 255;
+                if (b1 >= 0x80 && b1 <= 0x8F && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) {
+                    i <- idx + 4
+                } else {
+                    ok <- false
+                }
+            }
         } else {
-            bufPushByte(out, b);
-            i <- @i + 1
+            ok <- false
         }
     };
-    if (@hasNul) Err(BadRequest("NUL byte (0x00) not allowed in UTF-8 text/JSON body"))
-    else Ok(bufToString(out))
+    @ok
 }
+
+/// Strictly decode `ImmArray Int` bytes into a UTF-8 `String`, rejecting BOTH invalid RFC 3629
+/// UTF-8 byte sequences (e.g. bare `0xFF`, overlong encodings, surrogates) AND embedded NUL (`0x00`)
+/// bytes so `Text`/`Json` extractors never silently accept corrupt or truncated binary payloads.
+pub def decodeTextBytesStrict(bs: ImmArray Int): Result String ApiError =
+    if (!isValidUtf8Bytes(bs)) {
+        Err(BadRequest("invalid UTF-8 byte sequence in text/JSON body"))
+    } else {
+        let n = immArrayLen(bs);
+        let out = bufNew();
+        let i = cell 0;
+        let hasNul = cell false;
+        while (@i < n && !@hasNul) {
+            let b = immArrayGet(bs, @i) & 255;
+            if (b == 0) {
+                hasNul <- true
+            } else {
+                bufPushByte(out, b);
+                i <- @i + 1
+            }
+        };
+        if (@hasNul) Err(BadRequest("NUL byte (0x00) not allowed in UTF-8 text/JSON body"))
+        else Ok(bufToString(out))
+    }
 
 pub instance FromRequest s Text {
     def fromRequest(req: Request, _) = match req.bodyBytes {
@@ -1980,13 +2126,6 @@ data MatchHit s {
     }
 }
 
-data FallbackHit s {
-    FallbackHit {
-        handler: (Request, s) -> Response,
-        paramsRev: List (String, String),
-    }
-}
-
 def lookupStaticChild(children: List (String, RadixNode s), seg: String): Option (RadixNode s) = match children {
     Nil -> None,
     Cons((k, n), rest) -> if (k == seg) Some(n) else lookupStaticChild(rest, seg),
@@ -2038,36 +2177,62 @@ def matchRadixNode(
     },
 }
 
+data FallbackHit s {
+    FallbackHit {
+        handler: (Request, s) -> Response,
+        paramsRev: List (String, String),
+        depth: Int,
+        staticCount: Int,
+    }
+}
+
+def pickBetterFallback(
+    a: Option (FallbackHit s),
+    b: Option (FallbackHit s),
+): Option (FallbackHit s) = match (a, b) {
+    (None, _) -> b,
+    (Some(_), None) -> a,
+    (Some(ha), Some(hb)) ->
+        if (hb.depth > ha.depth) Some(hb)
+        else if (ha.depth > hb.depth) Some(ha)
+        else if (hb.staticCount > ha.staticCount) Some(hb)
+        else Some(ha),
+}
+
 def matchLongestFallback(
     node: RadixNode s,
     segs: List String,
     paramsRev: List (String, String),
-    best: Option (FallbackHit s),
+    depth: Int,
+    staticCount: Int,
 ): Option (FallbackHit s) = {
-    let nextBest = match node.fallbackHandler {
-        Some(h) -> Some(FallbackHit { handler: h, paramsRev: paramsRev }),
-        None -> best,
+    let selfHit = match node.fallbackHandler {
+        Some(h) -> Some(FallbackHit {
+            handler: h,
+            paramsRev: paramsRev,
+            depth: depth,
+            staticCount: staticCount,
+        }),
+        None -> None,
     };
     match segs {
-        Nil -> nextBest,
+        Nil -> selfHit,
         Cons(seg, rest) -> {
             let staticTry = match lookupStaticChild(node.staticChildren, seg) {
-                Some(child) -> matchLongestFallback(child, rest, paramsRev, None),
+                Some(child) -> matchLongestFallback(child, rest, paramsRev, depth + 1, staticCount + 1),
                 None -> None,
             };
-            match staticTry {
-                Some(hit) -> Some(hit),
-                None -> {
-                    let paramTry = match (node.paramName, node.paramChild) {
-                        (Some(pName), Some(pChild)) -> matchLongestFallback(pChild, rest, Cons((pName, seg), paramsRev), None),
-                        _ -> None,
-                    };
-                    match paramTry {
-                        Some(hit) -> Some(hit),
-                        None -> nextBest,
-                    }
-                },
-            }
+            let paramTry = match (node.paramName, node.paramChild) {
+                (Some(pName), Some(pChild)) -> matchLongestFallback(
+                    pChild,
+                    rest,
+                    Cons((pName, seg), paramsRev),
+                    depth + 1,
+                    staticCount,
+                ),
+                _ -> None,
+            };
+            pickBetterFallback(pickBetterFallback(staticTry, paramTry), selfHit)
         },
     }
 }
@@ -2190,15 +2355,24 @@ pub def (Layer l s) => routerLayer(layer: l, router: Router s): Router s = match
     },
 }
 
-/// Return `true` iff `status` is an RFC 9110/9112 bodyless status (`1xx` other than `101`, `204`, `205`, `304`).
+/// Return `true` iff `status` must never carry a response body (`1xx` other than `101`, `204`, `205`, `304`).
+/// Used both for body stripping and Fetch `Response(null, ...)` initialization.
 pub def isBodylessStatus(status: Int): Bool =
     status == 204 || status == 205 || status == 304 || (status >= 100 && status < 200 && status != 101)
+
+/// Return `true` iff `status` MUST NOT emit `Content-Length` on HTTP/1.x (RFC 9112 §6.3: `1xx`, `204`, `304`).
+/// Note: `205 Reset Content` is NOT in this set — per RFC 9110 §15.3.6 / RFC 9112 §6.3, HTTP/1.1 `205`
+/// responses MUST signal zero-length termination (`Content-Length: 0` or connection close).
+pub def isNoContentLengthStatus(status: Int): Bool =
+    status == 204 || status == 304 || (status >= 100 && status < 200)
 
 /// Strip response body for `HEAD` requests while preserving or computing the representation's
 /// `Content-Length` when known (omitting `Content-Length` for unknown-length streams per RFC 9110 §9.3.2).
 pub def stripHeadBody(resp: Response): Response = {
-    let hdrs = if (isBodylessStatus(resp.status)) {
+    let hdrs = if (isNoContentLengthStatus(resp.status)) {
         headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding")
+    } else if (resp.status == 205) {
+        headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", "0")
     } else if (headersHas(resp.headers, "content-length")) {
         headersRemove(resp.headers, "transfer-encoding")
     } else {
@@ -2218,14 +2392,18 @@ pub def stripHeadBody(resp: Response): Response = {
 
 /// Outermost HTTP method & status response finalizer (RFC 9110 §9.3.2 / RFC 9112 §6.3).
 ///
-/// - For `204`, `205`, `304`, and `1xx` (except `101`): forces `BodyEmpty` and removes
-///   `Content-Length` and `Transfer-Encoding`.
+/// - For `204`, `304`, and `1xx` (except `101`): forces `BodyEmpty` and removes `Content-Length` and `Transfer-Encoding`.
+/// - For `205 Reset Content`: forces `BodyEmpty`, removes `Transfer-Encoding`, and sets `Content-Length: 0`
+///   for HTTP/1.1 framing (while Fetch hosts still pass `null` body via `isBodylessStatus`).
 /// - For `HEAD`: suppresses bodies across ALL responses (matched GET fallback, explicit HEAD,
 ///   404, 405, middleware short-circuits, and custom `Service`s).
 pub def finalizeResponseForMethod(method: Method, resp: Response): Response =
-    if (isBodylessStatus(resp.status)) {
+    if (isNoContentLengthStatus(resp.status) && resp.status != 101) {
         let h = headersRemove(headersRemove(resp.headers, "content-length"), "transfer-encoding");
         Response { status: resp.status, headers: h, body: BodyEmpty }
+    } else if (resp.status == 205) {
+        let h = headersSet(headersRemove(resp.headers, "transfer-encoding"), "content-length", "0");
+        Response { status: 205, headers: h, body: BodyEmpty }
     } else if (method == Head) {
         stripHeadBody(resp)
     } else {
@@ -2239,8 +2417,8 @@ def dispatchCore(
 ): Response = {
     let segs = splitPathSegments(req.parts.path);
     match matchRadixNode(root, segs, Nil) {
-        None -> match matchLongestFallback(root, segs, Nil, None) {
-            Some(FallbackHit { handler, paramsRev }) ->
+        None -> match matchLongestFallback(root, segs, Nil, 0, 0) {
+            Some(FallbackHit { handler, paramsRev, depth: _, staticCount: _ }) ->
                 handler(requestWithPathParams(req, listRev(paramsRev)), st),
             None -> intoResponse(NotFound("route not found: " + req.parts.path)),
         },

@@ -630,11 +630,45 @@ pub verified def validateRequestHost(
         Err(ProtoError { status: 400, message: "missing required Host header" })
     } else if (@badSyntax) {
         Err(ProtoError { status: 400, message: "invalid Host header syntax" })
-    } else if (cnt == intToI64(1) && strLen(@hostVal) > 0) {
-        Ok(Some(@hostVal))
     } else {
-        Ok(targetAuthority)
+        // RFC 9112 §3.2.2: when request-target is in absolute-form, the target URI's authority
+        // determines the effective Host (taking precedence over any Host header field value).
+        match (targetForm, targetAuthority) {
+            (AbsoluteForm, Some(auth)) -> Ok(Some(auth)),
+            _ ->
+                if (cnt == intToI64(1) && strLen(@hostVal) > 0) Ok(Some(@hostVal))
+                else Ok(targetAuthority),
+        }
     }
+}
+
+verified def applyEffectiveHost(headers: List RawHeader, effectiveHost: String): List RawHeader = {
+    let cur = cell headers;
+    let out: Cell (List RawHeader) = cell Nil;
+    let replaced = cell false;
+    let total = listLen(headers);
+    let i = cell 0;
+    while (@i < total)
+        invariant 0 <= @i && @i <= total
+        decreases total - @i
+    {
+        let idx = @i;
+        match @cur {
+            Nil -> (),
+            Cons(h, rest) -> {
+                cur <- rest;
+                if (h.name == "host") {
+                    out <- Cons(RawHeader { name: "host", value: effectiveHost }, @out);
+                    replaced <- true
+                } else {
+                    out <- Cons(h, @out)
+                }
+            },
+        };
+        i <- idx + 1
+    };
+    let finalRev = if (@replaced) @out else Cons(RawHeader { name: "host", value: effectiveHost }, @out);
+    listRev(finalRev)
 }
 
 /// Strictly parse a non-negative ASCII decimal `Content-Length` integer into `Int64`.
@@ -1057,48 +1091,53 @@ pub verified def parseChunkSizeLine(line: String, maxChunkBytes: Int64): Result 
             Err(ProtoError { status: 400, message: "malformed chunk extension" })
         } else {
             let hexEnd = if (semi < 0) n else semi;
-            let hexPart = trimOws(strSlice(line, 0, hexEnd));
-            let hn = strLen(hexPart);
-            if (hn == 0) {
-                Err(ProtoError { status: 400, message: "invalid chunk size line" })
+            let b0 = strByteAt(line, 0);
+            if (b0 == 32 || b0 == 9) {
+                Err(ProtoError { status: 400, message: "leading whitespace not allowed in chunk size" })
             } else {
-                let acc = cell intToI64(0);
-                let i = cell 0;
-                let ok = cell true;
-                let maxDiv16 = 576460752303423487i64;
-                while (@i < hn)
-                    invariant 0 <= @i && @i <= hn
-                    invariant @ acc >= intToI64(0)
-                    decreases hn - @i
-                {
-                    let idx = @i;
-                    let b = strByteAt(hexPart, idx);
-                    let d = if (b >= 48 && b <= 57) b - 48
-                        else if (b >= 65 && b <= 70) b - 55
-                        else if (b >= 97 && b <= 102) b - 87
-                        else -1;
-                    if (d < 0) {
-                        ok <- false;
-                        i <- hn
-                    } else {
-                        let cur = @acc;
-                        if (cur > maxDiv16) {
+                let hexPart = if (semi < 0) strSlice(line, 0, hexEnd) else trimOws(strSlice(line, 0, hexEnd));
+                let hn = strLen(hexPart);
+                if (hn == 0) {
+                    Err(ProtoError { status: 400, message: "invalid chunk size line" })
+                } else {
+                    let acc = cell intToI64(0);
+                    let i = cell 0;
+                    let ok = cell true;
+                    let maxDiv16 = 576460752303423487i64;
+                    while (@i < hn)
+                        invariant 0 <= @i && @i <= hn
+                        invariant @ acc >= intToI64(0)
+                        decreases hn - @i
+                    {
+                        let idx = @i;
+                        let b = strByteAt(hexPart, idx);
+                        let d = if (b >= 48 && b <= 57) b - 48
+                            else if (b >= 65 && b <= 70) b - 55
+                            else if (b >= 97 && b <= 102) b - 87
+                            else -1;
+                        if (d < 0) {
                             ok <- false;
                             i <- hn
                         } else {
-                            acc <- cur * intToI64(16) + intToI64(d);
-                            i <- idx + 1
+                            let cur = @acc;
+                            if (cur > maxDiv16) {
+                                ok <- false;
+                                i <- hn
+                            } else {
+                                acc <- cur * intToI64(16) + intToI64(d);
+                                i <- idx + 1
+                            }
                         }
-                    }
-                };
-                if (!@ok) {
-                    Err(ProtoError { status: 400, message: "invalid or overflowing chunk size" })
-                } else {
-                    let sz = @acc;
-                    if (maxChunkBytes >= intToI64(0) && sz > maxChunkBytes) {
-                        Err(ProtoError { status: 413, message: "chunked request payload too large" })
+                    };
+                    if (!@ok) {
+                        Err(ProtoError { status: 400, message: "invalid or overflowing chunk size" })
                     } else {
-                        Ok(sz)
+                        let sz = @acc;
+                        if (maxChunkBytes >= intToI64(0) && sz > maxChunkBytes) {
+                            Err(ProtoError { status: 413, message: "chunked request payload too large" })
+                        } else {
+                            Ok(sz)
+                        }
                     }
                 }
             }
@@ -1166,9 +1205,15 @@ pub verified def parseRequestHead(
                     let ordered = listRev(@hdrs);
                     match validateRequestHost(reqLine.versionMinor, reqLine.targetForm, reqLine.authority, ordered) {
                         Err(e) -> Err(e),
-                        Ok(_) -> match resolveBodyFramingForVersion(reqLine.versionMinor, ordered, maxBodyBytes) {
-                            Err(e) -> Err(e),
-                            Ok(framing) -> Ok((reqLine, ordered, framing)),
+                        Ok(effectiveHostOpt) -> {
+                            let finalHdrs = match (reqLine.targetForm, effectiveHostOpt) {
+                                (AbsoluteForm, Some(effHost)) -> applyEffectiveHost(ordered, effHost),
+                                _ -> ordered,
+                            };
+                            match resolveBodyFramingForVersion(reqLine.versionMinor, finalHdrs, maxBodyBytes) {
+                                Err(e) -> Err(e),
+                                Ok(framing) -> Ok((reqLine, finalHdrs, framing)),
+                            }
                         },
                     }
                 },

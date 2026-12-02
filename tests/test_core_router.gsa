@@ -14,6 +14,7 @@ use web.core.{
     headersEmpty, headersSet, headersAppend, headersGet, headersGetAll, headersRemove, headersLen,
     requestNew, requestWithBytes, requestSetExtension, requestExtension,
     responseText, responseSetHeader, sseData, sseEvent,
+    isValidUtf8Bytes, decodeTextBytesStrict,
     parseJsonAs, encodeJsonString,
     get, post, put, delete, head, scope, with, mount, fallback, buildRouter, routerLayer,
 }
@@ -291,9 +292,48 @@ def testScopedFallbackAndRegressions(): Void = {
     assertEqInt("raw_bytes_200", rRawBytes.status, 200);
     assertEq("raw_bytes_len3", rRawBytes.bodyText, "rawlen=3");
 
-    // Text extractor rejects NUL bytes with 400
+    // Text extractor rejects NUL bytes AND invalid UTF-8 (bare 0xFF, overlong, surrogates) with 400
     let rTextNul = testSend(client, requestWithBytes(Post, "/text-strict", "", headersEmpty(), nulBytes));
     assertEqInt("text_nul_400", rTextNul.status, 400);
+
+    let badUtf8Mut = arrayNew(1, 0);
+    arraySet(badUtf8Mut, 0, 0xFF);
+    let badUtf8 = arrayFreeze(badUtf8Mut);
+    assertTrue("utf8_reject_0xff", !isValidUtf8Bytes(badUtf8));
+    let rTextBadUtf8 = testSend(client, requestWithBytes(Post, "/text-strict", "", headersEmpty(), badUtf8));
+    assertEqInt("text_0xff_400", rTextBadUtf8.status, 400);
+
+    let surrMut = arrayNew(3, 0);
+    arraySet(surrMut, 0, 0xED);
+    arraySet(surrMut, 1, 0xA0);
+    arraySet(surrMut, 2, 0x80);
+    assertTrue("utf8_reject_surrogate", !isValidUtf8Bytes(arrayFreeze(surrMut)));
+
+    // Scoped fallback longest-depth-first (depth 2 /:param/deeper beats depth 1 /fixed!)
+    let depthFbRouter = match buildRouter((), [
+        scope("/fixed", [
+            fallback((_: RequestParts) -> (404, "shallow-fixed")),
+        ]),
+        scope("/:param/deeper", [
+            fallback((parts: RequestParts) -> (404, "deep-param:" + parts.path)),
+        ]),
+    ]) {
+        Ok(r) -> r,
+        Err(e) -> panic("depth fb router failed: " + e),
+    };
+    let depthFbClient = testClient(depthFbRouter);
+    assertEq("fb_depth2_beats_static1", testGet(depthFbClient, "/fixed/deeper/missing").bodyText, "deep-param:/fixed/deeper/missing");
+    assertEq("fb_depth1_static", testGet(depthFbClient, "/fixed/other").bodyText, "shallow-fixed");
+
+    // 205 Reset Content forces BodyEmpty with Content-Length: 0 for HTTP/1.1 framing
+    let r205Router = match buildRouter((), [get("/reset", () -> (205, "ignored"))]) {
+        Ok(r) -> r,
+        Err(e) -> panic(e),
+    };
+    let r205 = testGet(testClient(r205Router), "/reset");
+    assertEqInt("core_205_status", r205.status, 205);
+    assertEq("core_205_empty", r205.bodyText, "");
+    assertEq("core_205_cl0", match testRespHeader(r205, "content-length") { Some(v) -> v, None -> "" }, "0");
 
     // Multi-value headers + extensions preserved through testSend
     let defaultMulti = testClientWithHeader(client, "x-multi", "default");

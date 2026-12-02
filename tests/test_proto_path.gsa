@@ -237,6 +237,7 @@ def testProtoKernels(): Void = {
     assertTrue("chunk_ext_bad_empty_name", !isValidChunkExt(";=bad"));
     assertTrue("chunk_ext_bad_unclosed", !isValidChunkExt(";k=\"unclosed"));
     assertTrue("chunk_ext_reject", match parseChunkSizeLine("5;=bad", 1024i64) { Err(e) -> e.status == 400, Ok(_) -> false });
+    assertTrue("chunk_lead_space_reject", match parseChunkSizeLine(" 5", 1024i64) { Err(e) -> e.status == 400, Ok(_) -> false });
     match parseChunkSizeLine("ff", 100i64) {
         Err(e) -> assertEqInt("chunk_413", e.status, 413),
         Ok(_) -> panic("expected 413 for oversized chunk"),
@@ -249,6 +250,19 @@ def testProtoKernels(): Void = {
             assertTrue("head_cl5", match framing { FramingContentLength(n) -> n == 5i64, _ -> false })
         },
         Err(e) -> panic("parseRequestHead failed: " + e.message),
+    };
+    // RFC 9112 §3.2.2: absolute-form target authority determines effective Host header
+    let absHead = "GET http://api.example:8443/v1?x=1 HTTP/1.1\r\nHost: ignored.local";
+    match parseRequestHead(absHead, 16, 1024i64) {
+        Ok((rl, hdrs, _)) -> {
+            assertEq("abs_head_path", rl.path, "/v1");
+            let effHost = match hdrs {
+                Cons(h, _) -> if (h.name == "host") h.value else "",
+                Nil -> "",
+            };
+            assertEq("abs_effective_host", effHost, "api.example:8443")
+        },
+        Err(e) -> panic("abs parseRequestHead failed: " + e.message),
     };
     match parseRequestHead("GET / HTTP/1.1\r\nX-No-Host: 1", 16, 1024i64) {
         Err(e) -> assertEqInt("head_no_host_400", e.status, 400),
