@@ -1,0 +1,18 @@
+name = "web"
+version = "0.2.0"
+src_dir = "src"
+tests = [
+    "tests/test_proto_path.sdr",
+    "tests/test_core_router.sdr",
+    "tests/test_layer_worker.sdr",
+    "tests/test_server.sdr",
+]
+
+[deps]
+parsec = { git = "github.com/sidra-lang/parsec.sdr", version = "0.4.0" }
+json = { git = "github.com/sidra-lang/json.sdr", version = "0.2.0" }
+cloudflare = { git = "github.com/sidra-lang/cloudflare.sdr", version = "0.2.0" }
+compress = { git = "github.com/sidra-lang/compress.sdr", version = "0.2.0" }
+uuid = { git = "github.com/sidra-lang/uuid.sdr", version = "0.2.0" }
+crypto = { git = "github.com/sidra-lang/crypto.sdr", version = "0.2.0" }
+net = { git = "github.com/sidra-lang/net.sdr", version = "0.2.0" }

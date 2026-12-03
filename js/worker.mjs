@@ -1,4 +1,4 @@
-// Official Cloudflare Workers / Fetch ESM host adapter for `geisha-lang/web.gsa`
+// Official Cloudflare Workers / Fetch ESM host adapter for `sidra-lang/web.sdr`
 // (supports both `--target js` and `--target wasm-gc`).
 //
 // Features:
@@ -53,7 +53,7 @@ export function createWebFetchHandler(
 
   const fn = glue[handlerName];
   if (typeof fn !== "function") {
-    throw new Error(`Geisha web worker handler '${handlerName}' is not exported`);
+    throw new Error(`Sidra web worker handler '${handlerName}' is not exported`);
   }
   const pullFn = typeof glue[pullName] === "function" ? glue[pullName] : null;
   const cancelFn = typeof glue[cancelName] === "function" ? glue[cancelName] : null;
@@ -77,7 +77,7 @@ export function createWebFetchHandler(
       );
       const res = JSON.parse(wire);
       if (res.error) {
-        throw new Error(`Geisha web worker adapter error (${res.error}): ${res.message ?? ""}`);
+        throw new Error(`Sidra web worker adapter error (${res.error}): ${res.message ?? ""}`);
       }
 
       const status = res.status ?? 200;
@@ -105,7 +105,7 @@ export function createWebFetchHandler(
 
       if (res.bodyEncoding === "stream") {
         if (!pullFn) {
-          throw new Error(`Geisha web worker stream pull export '${pullName}' is missing`);
+          throw new Error(`Sidra web worker stream pull export '${pullName}' is missing`);
         }
         const streamId = BigInt(res.streamId);
         const stream = new ReadableStream({

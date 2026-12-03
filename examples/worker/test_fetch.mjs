@@ -9,7 +9,7 @@ async function runSuite(label, handler) {
     new Request("https://example.com/hello/world", {
       method: "OPTIONS",
       headers: {
-        origin: "https://geisha.dev",
+        origin: "https://sidra.dev",
         "access-control-request-method": "POST",
       },
     }),
@@ -19,10 +19,10 @@ async function runSuite(label, handler) {
   assert.equal((await rPre.arrayBuffer()).byteLength, 0, `${label}: preflight empty body`);
 
   // 2. Singleton router + monotonic RequestIdLayer counter (edge-1 -> edge-2 -> edge-3)
-  const r1 = await handler.fetch(new Request("https://example.com/hello/geisha"));
+  const r1 = await handler.fetch(new Request("https://example.com/hello/sidra"));
   assert.equal(r1.status, 200);
   const id1 = r1.headers.get("x-request-id");
-  assert.equal(await r1.text(), '{"message":"hello, geisha","target":"worker"}');
+  assert.equal(await r1.text(), '{"message":"hello, sidra","target":"worker"}');
 
   const r2 = await handler.fetch(new Request("https://example.com/hello/world"));
   assert.equal(r2.status, 200);
@@ -63,10 +63,10 @@ async function runSuite(label, handler) {
   );
 
   // 5. HEAD body suppression across 200, 404, and 405!
-  const rHead200 = await handler.fetch(new Request("https://example.com/hello/geisha", { method: "HEAD" }));
+  const rHead200 = await handler.fetch(new Request("https://example.com/hello/sidra", { method: "HEAD" }));
   assert.equal(rHead200.status, 200);
   assert.equal((await rHead200.arrayBuffer()).byteLength, 0, `${label}: HEAD 200 0 bytes`);
-  assert.equal(Number(rHead200.headers.get("content-length")), 45);
+  assert.equal(Number(rHead200.headers.get("content-length")), 44);
 
   const rHead404 = await handler.fetch(new Request("https://example.com/no-such-route", { method: "HEAD" }));
   assert.equal(rHead404.status, 404);

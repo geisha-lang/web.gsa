@@ -1,4 +1,4 @@
-/// Zero-C Cloudflare Workers runtime adapter (`web.worker`) built on `cloudflare.gsa`.
+/// Zero-C Cloudflare Workers runtime adapter (`web.worker`) built on `cloudflare.sdr`.
 ///
 /// Compiles cleanly to `--target wasm-gc` and `--target js` alongside `web.core` and `web.layer`.
 ///
@@ -70,7 +70,7 @@ def registerWorkerStream(nextChunk: () -> Option String): Int = {
 }
 
 def lookupWorkerStream(id: Int): Option (() -> Option String) = {
-    let cur = cell @ gWorkerStreams;
+    let cur = cell @gWorkerStreams;
     let found: Cell (Option (() -> Option String)) = cell None;
     while (match @cur { Nil -> false, Cons(_, _) -> true } && match @found { None -> true, Some(_) -> false }) {
         match @cur {
@@ -88,7 +88,7 @@ def lookupWorkerStream(id: Int): Option (() -> Option String) = {
 
 /// Cancel and release a registered Worker stream handle (invoked from JS `ReadableStream.cancel`).
 pub def workerStreamCancel(streamId: Int): Void = {
-    let cur = cell @ gWorkerStreams;
+    let cur = cell @gWorkerStreams;
     let kept: Cell (List (Int, () -> Option String)) = cell Nil;
     while (match @cur { Nil -> false, Cons(_, _) -> true }) {
         match @cur {

@@ -1,7 +1,7 @@
 /// Formally verified URL percent-decoding, path segmentation, and traversal-safe
 /// static file path normalization (`web.path`).
 ///
-/// All kernels are marked `verified def` and statically proved by Z3 via `geisha verify`.
+/// All kernels are marked `verified def` and statically proved by Z3 via `sidra verify`.
 
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.list.{listRev}

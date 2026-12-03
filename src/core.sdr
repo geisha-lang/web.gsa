@@ -1,4 +1,4 @@
-/// Pure-Geisha cross-target core of the official Geisha Web framework (`web.core`).
+/// Pure-Sidra cross-target core of the official Sidra Web framework (`web.core`).
 ///
 /// Zero `sys.net` / zero C dependencies — compiles cleanly to `native`, `wasm-gc`, and `js`.
 ///
@@ -686,7 +686,7 @@ pub def apiErrorMessage(err: ApiError): String = match err {
 
 /// Generic JSON deserialization concept (`data Req : FromJson { ... }`).
 ///
-/// Uses Geisha's compile-time phantom labels (`KnownLabel`, `Field l a`, `Ctor l a`)
+/// Uses Sidra's compile-time phantom labels (`KnownLabel`, `Field l a`, `Ctor l a`)
 /// for zero-boilerplate decoding with structured `$.field` error paths.
 pub concept FromJson a {
     fromJson: Value -> Result a DecodeErr
@@ -945,17 +945,17 @@ pub instance (ToJson a, ToJson b) => ToJson (Sum a b) {
     }
 }
 
-/// Parse a raw JSON string into any type implementing `FromJson` via `geisha-lang/json.gsa`.
+/// Parse a raw JSON string into any type implementing `FromJson` via `sidra-lang/json.sdr`.
 pub def (FromJson a) => parseJsonAs(raw: String): Result a DecodeErr =
     match jsonParse(raw) {
         Err(msg) -> Err(makeErr("$", "invalid JSON syntax: " + msg)),
         Ok(val) -> fromJson(val),
     }
 
-/// Serialize any type implementing `ToJson` into compact RFC 8259 JSON text via `geisha-lang/json.gsa`.
+/// Serialize any type implementing `ToJson` into compact RFC 8259 JSON text via `sidra-lang/json.sdr`.
 pub def (ToJson a) => encodeJsonString(val: a): String = jsonStringify(toJson(val))
 
-/// Serialize any type implementing `ToJson` into indented JSON text via `geisha-lang/json.gsa`.
+/// Serialize any type implementing `ToJson` into indented JSON text via `sidra-lang/json.sdr`.
 pub def (ToJson a) => encodeJsonPretty(val: a): String = jsonStringifyPretty(toJson(val))
 
 // ============================================================================

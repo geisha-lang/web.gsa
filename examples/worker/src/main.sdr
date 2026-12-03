@@ -121,4 +121,4 @@ pub def workerStreamPull(streamId: Int): String = coreWorkerStreamPull(streamId)
 pub def workerStreamCancel(streamId: Int): Void = coreWorkerStreamCancel(streamId)
 
 pub def main(): Void =
-    printLn(fetchEntry("GET", "/hello/geisha", "", "[]", ""))
+    printLn(fetchEntry("GET", "/hello/sidra", "", "[]", ""))

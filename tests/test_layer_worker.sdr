@@ -1,4 +1,4 @@
-/// Tests for `web.layer`, `web.request_id` (UUID v7), and `web.worker` (`cloudflare.gsa`).
+/// Tests for `web.layer`, `web.request_id` (UUID v7), and `web.worker` (`cloudflare.sdr`).
 
 use std.str.{intToStr, strContains, strStartsWith}
 use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
@@ -51,7 +51,7 @@ def testCorsAndRequestId(): Void = {
         Err(e) -> panic(e),
     };
     let stack = (
-        corsLayerAllowOrigin("https://geisha.dev"),
+        corsLayerAllowOrigin("https://sidra.dev"),
         (uuidV7RequestIdLayer(), logLayer),
     );
     let router = routerLayer(stack, r0);
@@ -59,13 +59,13 @@ def testCorsAndRequestId(): Void = {
 
     // Preflight OPTIONS
     let preHdrs = headersSet(
-        headersSet(headersEmpty(), "origin", "https://geisha.dev"),
+        headersSet(headersEmpty(), "origin", "https://sidra.dev"),
         "access-control-request-method",
         "POST",
     );
     let rPre = testOptions(client, "/hello", preHdrs);
     assertEqInt("cors_pre_204", rPre.status, 204);
-    assertEq("cors_origin", match testRespHeader(rPre, "access-control-allow-origin") { Some(v) -> v, None -> "" }, "https://geisha.dev");
+    assertEq("cors_origin", match testRespHeader(rPre, "access-control-allow-origin") { Some(v) -> v, None -> "" }, "https://sidra.dev");
     assertEq("cors_creds", match testRespHeader(rPre, "access-control-allow-credentials") { Some(v) -> v, None -> "" }, "true");
 
     // Normal GET generates RFC 9562 UUID v7 (36 chars, version nibble '7' at index 14)
@@ -123,8 +123,8 @@ def testGzipAndBearerAuth(): Void = {
     assertTrue("auth_www", match testRespHeader(r401, "www-authenticate") { Some(v) -> strStartsWith(v, "Bearer "), None -> false });
 
     // Tampered token -> 401
-    let goodTok = signBearerToken(secret, "alice@geisha.dev");
-    assertTrue("verify_good", match verifyBearerToken(secret, goodTok) { Ok(s) -> s == "alice@geisha.dev", Err(_) -> false });
+    let goodTok = signBearerToken(secret, "alice@sidra.dev");
+    assertTrue("verify_good", match verifyBearerToken(secret, goodTok) { Ok(s) -> s == "alice@sidra.dev", Err(_) -> false });
     let badTok = goodTok + "0";
     let rBad = testRequest(client, Get, "/secret", headersSet(headersEmpty(), "authorization", "Bearer " + badTok), "");
     assertEqInt("auth_bad_401", rBad.status, 401);
@@ -139,7 +139,7 @@ def testGzipAndBearerAuth(): Void = {
     assertEqInt("gz_200", rGz.status, 200);
     assertEq("gz_ce", match testRespHeader(rGz, "content-encoding") { Some(v) -> v, None -> "" }, "gzip");
     assertTrue("gz_vary", match testRespHeader(rGz, "vary") { Some(v) -> strContains(v, "Accept-Encoding"), None -> false });
-    let expectedBody = "alice@geisha.dev:" + payloadText;
+    let expectedBody = "alice@sidra.dev:" + payloadText;
     assertTrue("gz_smaller", immArrayLen(rGz.bodyBytes) < strLen(expectedBody));
     match gzipDecompress(CompMkBytes(rGz.bodyBytes, immArrayLen(rGz.bodyBytes))) {
         Ok(dec) -> assertEq("gz_roundtrip", bytesToString(dec), expectedBody),

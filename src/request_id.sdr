@@ -1,7 +1,7 @@
-/// `Send`-safe RFC 9562 UUID v7 `RequestIdLayer` powered by `geisha-lang/uuid.gsa` (`web.request_id`).
+/// `Send`-safe RFC 9562 UUID v7 `RequestIdLayer` powered by `sidra-lang/uuid.sdr` (`web.request_id`).
 ///
 /// Separated from `web.layer` so `web.layer` remains 100% compatible with `--target wasm-gc`
-/// (currently `uuid.gsa` v0.1.0 imports `sys.time`, whose unused `sleepMs` extern is rejected
+/// (currently `uuid.sdr` v0.1.0 imports `sys.time`, whose unused `sleepMs` extern is rejected
 /// by the `wasm-gc` backend). Works out-of-the-box on `native` and `js` and holds only
 /// pure `Send`-safe state (no closure fields) so it composes inside `web.server`'s multi-threaded pool.
 
@@ -26,7 +26,7 @@ def nextMonotonicV7(mu: MVar (Int64, Int, Rng), tsMs: Int64): String = {
     uuidToString(v7FromParts(ms, seq, randB))
 }
 
-/// `Send`-safe RFC 9562 UUID v7 request-id middleware backed by `uuid.gsa`.
+/// `Send`-safe RFC 9562 UUID v7 request-id middleware backed by `uuid.sdr`.
 pub data UuidV7RequestIdLayer {
     UuidV7Live {
         headerName: String,
@@ -40,7 +40,7 @@ pub data UuidV7RequestIdLayer {
 }
 
 /// Construct a `Send`-safe, thread-safe `UuidV7RequestIdLayer` generating RFC 9562 UUID v7
-/// identifiers via `uuid.gsa`.
+/// identifiers via `uuid.sdr`.
 pub def uuidV7RequestIdLayer(): UuidV7RequestIdLayer = UuidV7Live {
     headerName: "x-request-id",
     fallbackMu: mvarNew((intToI64(0), 0, fromSeed(0x5745425F5637i64))),

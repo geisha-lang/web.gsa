@@ -419,8 +419,8 @@ def testRouterAndTestClient(): Void = {
     assertEq("wildcard", rWild.bodyText, "wild:a/b/c.txt");
 
     // Generic FromQuery
-    let rSearch = testGet(client, "/search?page=3&active=true&q=geisha+web");
-    assertEq("query_ok", rSearch.bodyText, "3|1|geisha web");
+    let rSearch = testGet(client, "/search?page=3&active=true&q=sidra+web");
+    assertEq("query_ok", rSearch.bodyText, "3|1|sidra web");
 
     // 6-arg handler: Bearer + Path + Query + Header + State + Json
     let putHdrs = headersSet(

@@ -1,6 +1,6 @@
 name = "web_worker_example"
-version = "0.1.0"
-entry = "src/main.gsa"
+version = "0.2.0"
+entry = "src/main.sdr"
 
 [deps]
 web = { path = "../.." }

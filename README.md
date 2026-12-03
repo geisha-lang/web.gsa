@@ -1,6 +1,6 @@
-# `web.gsa` — Official Geisha Web Backend Framework (v0.1)
+# `web.sdr` — Official Sidra Web Backend Framework (v0.1)
 
-A zero-macro, statically typed, formally verified Web backend framework for [Geisha](https://github.com/geisha-lang/geisha.gsa), combining Axum-style ergonomic extractors, Tower-style static-dispatch onion middleware, an immutable `Send` Radix Trie router, Z3-verified HTTP/1.1 protocol & path-traversal safety kernels, a zero-port in-memory `TestClient`, a Cloudflare Workers adapter (`wasm-gc` / `js`), and a native HTTP/1.1 + WebSocket server.
+A zero-macro, statically typed, formally verified Web backend framework for [Sidra](https://github.com/sidra-lang/sidra.sdr), combining Axum-style ergonomic extractors, Tower-style static-dispatch onion middleware, an immutable `Send` Radix Trie router, Z3-verified HTTP/1.1 protocol & path-traversal safety kernels, a zero-port in-memory `TestClient`, a Cloudflare Workers adapter (`wasm-gc` / `js`), and a native HTTP/1.1 + WebSocket server.
 
 ## Module Architecture
 
@@ -9,15 +9,15 @@ A zero-macro, statically typed, formally verified Web backend framework for [Gei
 | `web.core` | `native` / `wasm-gc` / `js` | Core HTTP types (`Method`, opaque case-insensitive `Headers`, `RequestParts`, `Request`, `Response`, `ResponseBody`, `ApiError`), zero-keyword Generic `FromJson`/`ToJson`/`FromQuery`, 5 orthogonal open concepts (`FromRequestParts`/`FromRequest`, `WebHandler`, `IntoResponse`, `Layer`, `Service`), declarative `Route s` ADT & frozen `Send` Radix Trie `Router s` |
 | `web.proto` | `native` / `wasm-gc` / `js` | Z3-verified (`verified def`) HTTP/1.1 request line, header, strict `Content-Length`, anti-Request-Smuggling (`CL+TE` / duplicate conflicting `CL`), and chunked size-line parser using `std.simd.StrSpan` |
 | `web.path` | `native` / `wasm-gc` / `js` | Z3-verified (`verified def`) URL percent/form decoding, SIMD path segmentation, and traversal-free static file path normalization (`isSafeRelPath` / `resolveStaticPath`) |
-| `web.layer` | `native` / `wasm-gc` / `js` | Pure `Send`-safe static-dispatch middleware: `CorsLayer`, `RequestIdLayer`, `GzipLayer` (`compress.gsa`), `BearerAuthLayer` (`crypto.gsa` HMAC-SHA256 + `constantTimeEq`), `LoggerLayer` |
-| `web.request_id` | `native` / `js` | `Send`-safe RFC 9562 UUID v7 `UuidV7RequestIdLayer` backed by `geisha-lang/uuid.gsa` |
+| `web.layer` | `native` / `wasm-gc` / `js` | Pure `Send`-safe static-dispatch middleware: `CorsLayer`, `RequestIdLayer`, `GzipLayer` (`compress.sdr`), `BearerAuthLayer` (`crypto.sdr` HMAC-SHA256 + `constantTimeEq`), `LoggerLayer` |
+| `web.request_id` | `native` / `js` | `Send`-safe RFC 9562 UUID v7 `UuidV7RequestIdLayer` backed by `sidra-lang/uuid.sdr` |
 | `web.test` | `native` / `wasm-gc` / `js` | Zero-port, microsecond in-memory `TestClient` implementing `Service` |
 | `web.worker` | `native` / `wasm-gc` / `js` | Zero-C Cloudflare Workers adapter (`handleFetchBinary`, `workerStreamPull`/`workerStreamCancel`, lossless ordered header pairs, Base64 binary transport, `null` 204/205/304 bodies, explicit `WorkerError`, paired with [`js/worker.mjs`](js/worker.mjs) `createWebFetchHandler`) |
 | `web.server` | `native` | Native HTTP/1.1 server generic over `net.stream.ByteStream` with dedicated bounded `std.actor` I/O worker pool, raw-byte head validation, `Expect: 100-continue`, outermost `HEAD`/bodyless suppression & header validation, bounded `stopServerGraceful`, Keep-Alive, Chunked, SSE, atomic `withMmap` + POSIX `realpath` static files (`ETag`/`If-Range`/`If-None-Match`/`Range`), and RFC 6455 fragmented server-role WebSocket (`wsUpgrade` + `net.ws.wsAcceptKey`) |
 
 ## Quick Start
 
-```geisha
+```sidra
 use web.core.{
     FromJson, ToJson, Path, Bearer, State, Json, ApiError, BadRequest,
     get, put, scope, with, buildRouter, routerLayer,
@@ -92,15 +92,15 @@ pub def main(): Void = {
 ## Local Verification
 
 ```sh
-geisha fmt --check
-geisha fmt --check examples/worker/src/main.gsa
-geisha check
-geisha verify
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha test --release
+sidra fmt --check
+sidra fmt --check examples/worker/src/main.sdr
+sidra check
+sidra verify
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test --release
 
 # Cross-target Worker Fetch E2E (js + wasm-gc via js/worker.mjs)
-(cd examples/worker && geisha build --target js && node test_fetch.mjs js && geisha build --target wasm-gc && node test_fetch.mjs wasm-gc)
+(cd examples/worker && sidra build --target js && node test_fetch.mjs js && sidra build --target wasm-gc && node test_fetch.mjs wasm-gc)
 ```
 
 ## License

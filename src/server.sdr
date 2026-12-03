@@ -28,8 +28,8 @@ use std.sync.{
     Chan, chanNew, chanSend, chanRecv, chanTryRecv, chanClose,
 }
 use std.task.{spawn}
-use sys.ffi.{dlSymDefault, offset64, withStr, withStack, ptrToStrOpt}
-use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, mmapLen, mmapPtr, withMmap}
+use sys.ffi.{dlSymDefault, offset64, withStack, ptrToStrOpt}
+use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, mmapLen, mmapByteAt, mmapSliceToString, withMmap}
 use sys.net.{
     TcpListener, TcpStream, ShutdownWrite, ShutdownBoth,
     tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpClose, tcpCloseListener,
@@ -1240,7 +1240,7 @@ def intToHexLower(n: Int): String =
             v <- @v >>> 4
         };
         let out = bufNew();
-        let cur = cell @ rev;
+        let cur = cell @rev;
         while (match @cur { Nil -> false, Cons(_, _) -> true }) {
             match @cur {
                 Nil -> (),
@@ -1419,8 +1419,8 @@ def writeFileResponseAtomic(
                             while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
                                 let rem = sendLen - @sent;
                                 let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
-                                let p = offset64(mmapPtr(mm), offset + @sent);
-                                match streamWritePtr(stream, p, step) {
+                                let chunkStr = mmapSliceToString(mm, i64ToInt(offset + @sent), step);
+                                match streamWrite(stream, chunkStr) {
                                     Ok(_) -> sent <- @sent + intToI64(step),
                                     Err(e) -> err <- Some(e),
                                 }
@@ -2230,17 +2230,17 @@ pub def (Service svc Request Response, Send svc) => serve(
 // 8. Static File Serving (realpath Containment + ETag / If-Range / 304 / Range)
 // ============================================================================
 
-extern ptr def c_realpath(fp: Ptr, path: ScopedPtr, resolved: ScopedPtr): Option Ptr
+extern ptr def c_realpath(fp: Ptr, path: String, resolved: ScopedPtr): Option Ptr
 
 /// Fail-closed POSIX `realpath` resolver: returns `None` if `realpath` symbol is unavailable
 /// or the path cannot be canonicalized (NEVER falls back silently to unchecked raw paths).
 def resolveRealPath(p: String): Option String =
     match dlSymDefault("realpath") {
         None -> None,
-        Some(fp) -> withStr(p, sp -> withStack(4096, outBuf -> match c_realpath(fp, sp, outBuf) {
+        Some(fp) -> withStack(4096, outBuf -> match c_realpath(fp, p, outBuf) {
             None -> None,
             Some(resPtr) -> ptrToStrOpt(Some(resPtr)),
-        })),
+        }),
     }
 
 /// Verify `candidatePath` canonicalizes strictly inside `rootDir`, returning `Some(canonicalPath)`.
@@ -2557,10 +2557,10 @@ pub def staticSha256Hex(bs: ImmArray Int): String = {
 
 def mmapReadImmBytes(mm: Mmap, offset: Int64, length: Int): ImmArray Int = {
     let arr = arrayNew(length, 0);
-    let base = offset64(mmapPtr(mm), offset);
+    let base = i64ToInt(offset);
     let i = cell 0;
     while (@i < length) {
-        arraySet(arr, @i, ptrByteAt(base, @i) & 255);
+        arraySet(arr, @i, mmapByteAt(mm, base + @i) & 255);
         i <- @i + 1
     };
     arrayFreeze(arr)
@@ -2746,7 +2746,7 @@ def serveStaticFileEval(rootDir: String, defaultFile: String, rawRelPath: String
 ///   `mappedLen == expectedTotalSize` before writing any HTTP status line (aborting with `500`
 ///   if the file grew or shrank so `206 Content-Range` never emits an inconsistent total length).
 ///
-/// Platform boundary note: Geisha's `sys.fs.withMmap` currently opens files by path rather than
+/// Platform boundary note: Sidra's `sys.fs.withMmap` currently opens files by path rather than
 /// an `openat(O_NOFOLLOW)` file descriptor, so while canonical `realpath` containment and pre-head
 /// length consistency are enforced, a microsecond-window kernel directory swap between `realpath`
 /// and `withMmap` cannot be prevented until fd-based `openat` + `mmap(fd)` primitives are added.

@@ -69,7 +69,7 @@ def readAllBytesFromStream(stream: TcpStream): ImmArray Int = {
                 } else {
                     let need = @len + n;
                     if (need > @cap) {
-                        let nc = cell @ cap;
+                        let nc = cell @cap;
                         while (@nc < need) { nc <- @nc * 2 };
                         let nextArr = arrayNew(@nc, 0);
                         let oldArr = @buf;
@@ -454,8 +454,8 @@ def makeImmBytes(vals: List Int): ImmArray Int = {
 
 def testFullServer(): Void = {
     let tag = intToStr(i64ToInt(nowMs() & 2147483647i64));
-    let tmpDir = "/tmp/geisha_web_static_" + tag;
-    let outsideFile = "/tmp/geisha_web_outside_" + tag + ".txt";
+    let tmpDir = "/tmp/sidra_web_static_" + tag;
+    let outsideFile = "/tmp/sidra_web_outside_" + tag + ".txt";
     let _ = mkdirAll(tmpDir);
     let staticContent = "0123456789abcdefghijklmnopqrstuvwxyz";
     let tinyStaticContent = "0123456789";
@@ -569,7 +569,13 @@ def testFullServer(): Void = {
             while (@running) {
                 match conn.recv() {
                     Ok(WsFrameText { text, rawBytes }) -> {
-                        if (immArrayLen(rawBytes) != strLen(text)) {
+                        let hasNul = cell false;
+                        let ni = cell 0;
+                        while (@ni < immArrayLen(rawBytes)) {
+                            if (immArrayGet(rawBytes, @ni) == 0) hasNul <- true else ();
+                            ni <- @ni + 1
+                        };
+                        if (@hasNul) {
                             // Embedded U+0000 present: echo exact raw UTF-8 bytes losslessly!
                             let _ = conn.sendTextBytes(rawBytes);
                             ()
@@ -651,7 +657,7 @@ def testFullServer(): Void = {
     assertTrue("ka1_pong", strContains(kaResp1, "pong"));
     assertTrue("ka1_rid", strContains(kaResp1, "x-request-id: "));
 
-    let jsonPayload = "{\"msg\":\"geisha\",\"n\":21}";
+    let jsonPayload = "{\"msg\":\"sidra\",\"n\":21}";
     let _ = tcpWrite(
         kaConn,
         "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: "
@@ -662,7 +668,7 @@ def testFullServer(): Void = {
     let kaResp2 = immToStr(readAllBytesFromStream(kaConn));
     tcpClose(kaConn);
     assertTrue("ka2_200", strContains(kaResp2, "HTTP/1.1 200 OK"));
-    assertTrue("ka2_echo", strContains(kaResp2, "\"echo\":\"geisha\""));
+    assertTrue("ka2_echo", strContains(kaResp2, "\"echo\":\"sidra\""));
     assertTrue("ka2_doubled", strContains(kaResp2, "\"doubled\":42"));
 
     // 2. Chunked request body

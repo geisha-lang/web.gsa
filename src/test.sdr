@@ -77,7 +77,7 @@ def mergeHeaders(defaults: Headers, overrides: Headers): Headers = {
     };
     // Append all override values in original order, preserving multi-value headers
     let curAdd = cell pairs;
-    let acc = cell @ stripped;
+    let acc = cell @stripped;
     while (match @curAdd { Nil -> false, Cons(_, _) -> true }) {
         match @curAdd {
             Nil -> (),

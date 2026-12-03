@@ -1,4 +1,4 @@
-/// Pure-Geisha cross-target, `Send`-safe middleware layers (`web.layer`).
+/// Pure-Sidra cross-target, `Send`-safe middleware layers (`web.layer`).
 ///
 /// Compiles cleanly to `native`, `wasm-gc`, and `js` with zero `sys.net` / zero C
 /// dependencies. Every layer ADT holds pure `Send`-safe data (no closure fields) so
@@ -6,8 +6,8 @@
 /// and remain `Send` across `web.server`'s multi-threaded I/O worker pool:
 /// - `CorsLayer`: RFC 6454 / Fetch CORS preflight (`OPTIONS`) & response headers
 /// - `RequestIdLayer`: request-id propagation & monotonic atomic generation
-/// - `GzipLayer`: RFC 1952 gzip compression via `compress.gsa` with `Accept-Encoding`/`Vary` negotiation
-/// - `BearerAuthLayer`: HMAC-SHA256 bearer token verification via `crypto.gsa` + `constantTimeEq`
+/// - `GzipLayer`: RFC 1952 gzip compression via `compress.sdr` with `Accept-Encoding`/`Vary` negotiation
+/// - `BearerAuthLayer`: HMAC-SHA256 bearer token verification via `crypto.sdr` + `constantTimeEq`
 /// - `LoggerLayer`: structured access logging (stdout or `Send`-safe sink)
 
 use std.list.{listRev}
@@ -186,7 +186,7 @@ pub instance Layer CorsLayer s {
 /// a fresh monotonic ID, attaching it to request extensions (`"request_id"`),
 /// request headers, and response headers.
 ///
-/// For RFC 9562 UUID v7 IDs backed by `uuid.gsa`, use `web.request_id.UuidV7RequestIdLayer`.
+/// For RFC 9562 UUID v7 IDs backed by `uuid.sdr`, use `web.request_id.UuidV7RequestIdLayer`.
 pub data RequestIdLayer {
     RequestIdLayer {
         headerName: String,
@@ -235,10 +235,10 @@ pub instance Layer RequestIdLayer s {
 }
 
 // ============================================================================
-// 3. GzipLayer (`compress.gsa` RFC 1952 gzip + Accept-Encoding/Vary)
+// 3. GzipLayer (`compress.sdr` RFC 1952 gzip + Accept-Encoding/Vary)
 // ============================================================================
 
-/// Automatic RFC 1952 gzip response compression middleware powered by `compress.gsa`.
+/// Automatic RFC 1952 gzip response compression middleware powered by `compress.sdr`.
 pub data GzipLayer {
     GzipLayer {
         minBytes: Int,
@@ -693,7 +693,7 @@ pub instance Layer GzipLayer s {
 }
 
 // ============================================================================
-// 4. BearerAuthLayer (`crypto.gsa` HMAC-SHA256 + `constantTimeEq`)
+// 4. BearerAuthLayer (`crypto.sdr` HMAC-SHA256 + `constantTimeEq`)
 // ============================================================================
 
 /// Issue an HMAC-SHA256 signed bearer token (`<base64url(subject)>.<hmac_sha256_hex>`).
@@ -733,7 +733,7 @@ pub def verifyBearerToken(secret: String, token: String): Result String String =
     }
 }
 
-/// `Send`-safe HMAC-SHA256 Bearer Authentication middleware powered by `crypto.gsa`.
+/// `Send`-safe HMAC-SHA256 Bearer Authentication middleware powered by `crypto.sdr`.
 ///
 /// Validates `Authorization: Bearer <token>` in constant time (`constantTimeEq`),
 /// short-circuits with `401 Unauthorized` + `WWW-Authenticate: Bearer` on failure,

@@ -1,6 +1,6 @@
 build/
 examples/*/build/
-geisha.local.toml
+sidra.local.toml
 *.o
 *.wasm
 *.d.ts

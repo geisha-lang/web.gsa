@@ -1,7 +1,7 @@
 /// Formally verified HTTP/1.1 wire-protocol safety kernel (`web.proto`).
 ///
 /// Uses `std.simd.StrSpan` and `verified def` loop invariants/termination measures
-/// proved by Z3 via `geisha verify` to prevent out-of-bounds reads, integer overflow,
+/// proved by Z3 via `sidra verify` to prevent out-of-bounds reads, integer overflow,
 /// CRLF header injection, malformed chunk extensions, Host smuggling, and CL.TE / TE.CL
 /// HTTP Request Smuggling.
 
@@ -890,7 +890,7 @@ pub verified def finalizeBodyFraming(
 /// - Rejects duplicate or non-`chunked` `Transfer-Encoding` (`400`/`501`)
 ///
 /// Loop termination/bounds and the final framing decision (`finalizeBodyFraming`)
-/// are proved by Z3 via `geisha verify`.
+/// are proved by Z3 via `sidra verify`.
 pub verified def resolveBodyFramingForVersion(
     versionMinor: Int,
     headers: List RawHeader,
