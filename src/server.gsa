@@ -29,7 +29,7 @@ use std.sync.{
 }
 use std.task.{spawn}
 use sys.ffi.{dlSymDefault, offset64, withStr, withStack, ptrToStrOpt}
-use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, withMmap}
+use sys.fs.{Mmap, fileExists, isDir, fileSize, fileMtimeMs, mmapLen, mmapPtr, withMmap}
 use sys.net.{
     TcpListener, TcpStream, ShutdownWrite, ShutdownBoth,
     tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpClose, tcpCloseListener,
@@ -1381,7 +1381,7 @@ def writeFileResponseAtomic(
         Ok(wantKeepAlive)
     } else {
         let mmapRes = withMmap(path, (mm: Mmap) -> {
-            let fileLen = mm.len;
+            let fileLen = mmapLen(mm);
             let crTotalMismatch = match expectedCrTotal {
                 Some(expTot) -> fileLen != expTot,
                 None -> false,
@@ -1419,7 +1419,7 @@ def writeFileResponseAtomic(
                             while (@sent < sendLen && match @err { None -> true, Some(_) -> false }) {
                                 let rem = sendLen - @sent;
                                 let step = if (rem > 65536i64) 65536 else i64ToInt(rem);
-                                let p = offset64(mm.ptr, offset + @sent);
+                                let p = offset64(mmapPtr(mm), offset + @sent);
                                 match streamWritePtr(stream, p, step) {
                                     Ok(_) -> sent <- @sent + intToI64(step),
                                     Err(e) -> err <- Some(e),
@@ -2557,7 +2557,7 @@ pub def staticSha256Hex(bs: ImmArray Int): String = {
 
 def mmapReadImmBytes(mm: Mmap, offset: Int64, length: Int): ImmArray Int = {
     let arr = arrayNew(length, 0);
-    let base = offset64(mm.ptr, offset);
+    let base = offset64(mmapPtr(mm), offset);
     let i = cell 0;
     while (@i < length) {
         arraySet(arr, @i, ptrByteAt(base, @i) & 255);
@@ -2661,7 +2661,7 @@ data StaticMmapSnapshot {
 
 def readStaticMmapSnapshot(realPath: String): Result StaticMmapSnapshot String =
     withMmap(realPath, (mm: Mmap) -> {
-        let mappedSz = mm.len;
+        let mappedSz = mmapLen(mm);
         if (mappedSz <= intToI64(0)) {
             SnapEmpty
         } else if (mappedSz > staticSingleMmapMaxBytes64()) {
