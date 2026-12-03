@@ -17,6 +17,7 @@
 
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj, DecodeErr, makeErr, formatErr}
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, withField, fieldName, withCtor, ctorName}
 use std.list.{listAppend, listLen, listRev}
 use std.str.{intToStr, i64ToStr, parseInt, parseInt64, strStartsWith, strJoin}
 use json.{parse as jsonParse, stringify as jsonStringify, stringifyPretty as jsonStringifyPretty}
