@@ -739,15 +739,8 @@ pub instance FromJson Bool {
 
 pub instance FromJson Int {
     def fromJson(v) = match v {
-        VInt(n) -> Ok(i64ToInt(n)),
-        _ -> Err(makeErr("$", "expected integer")),
-    }
-}
-
-pub instance FromJson Int64 {
-    def fromJson(v) = match v {
         VInt(n) -> Ok(n),
-        _ -> Err(makeErr("$", "expected 64-bit integer")),
+        _ -> Err(makeErr("$", "expected integer")),
     }
 }
 
@@ -886,10 +879,6 @@ pub instance ToJson Bool {
 }
 
 pub instance ToJson Int {
-    def toJson(n) = VInt(intToI64(n))
-}
-
-pub instance ToJson Int64 {
     def toJson(n) = VInt(n)
 }
 
@@ -1042,16 +1031,6 @@ pub instance FromQueryVal Int {
     }
 }
 
-pub instance FromQueryVal Int64 {
-    def fromQueryVal(opt) = match opt {
-        Some(s) -> match parseInt64(s) {
-            Ok(n) -> Ok(n),
-            Err(_) -> Err(BadRequest("invalid int64 query parameter: " + s)),
-        },
-        None -> Err(BadRequest("missing required int64 query parameter")),
-    }
-}
-
 pub instance FromQueryVal Bool {
     def fromQueryVal(opt) = match opt {
         Some(s) -> {
@@ -1126,16 +1105,6 @@ pub instance FromParam Int {
     }
 }
 
-pub instance FromParam Int64 {
-    def fromParam(raw) = match percentDecode(raw) {
-        Err(e) -> Err(BadRequest("invalid path parameter: " + e)),
-        Ok(decoded) -> match parseInt64(decoded) {
-            Ok(n) -> Ok(n),
-            Err(_) -> Err(BadRequest("invalid int64 path parameter: " + decoded)),
-        },
-    }
-}
-
 pub instance FromParam Bool {
     def fromParam(raw) = match percentDecode(raw) {
         Err(e) -> Err(BadRequest("invalid path parameter: " + e)),
@@ -1164,13 +1133,6 @@ pub instance FromPathParams Int {
     def fromPathParams(ps) = match ps {
         Cons((_, raw), _) -> fromParam(raw),
         Nil -> Err(BadRequest("missing integer path parameter")),
-    }
-}
-
-pub instance FromPathParams Int64 {
-    def fromPathParams(ps) = match ps {
-        Cons((_, raw), _) -> fromParam(raw),
-        Nil -> Err(BadRequest("missing int64 path parameter")),
     }
 }
 
