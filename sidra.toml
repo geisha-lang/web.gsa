@@ -6,6 +6,7 @@ tests = [
     "tests/test_core_router.sdr",
     "tests/test_layer_worker.sdr",
     "tests/test_server.sdr",
+    "tests/test_hmr.sdr",
 ]
 
 [deps]
