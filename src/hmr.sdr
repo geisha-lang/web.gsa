@@ -1,0 +1,858 @@
+/// Native pure-Sidra Hot Module Replacement (HMR) dev server, file watcher,
+/// SSE broadcast hub, and `Send`-safe `Layer` (`web.hmr`).
+///
+/// Designed specifically to pair with Carafe's Web WasmGC + WebGL2 host (`carafe.js`)
+/// and any `web.sdr` application router without Node.js or Vite:
+/// - **Target isolation**: lives strictly outside `web.core` / `web.layer` / `web.worker`
+///   so cross-target (`wasm-gc` / `js`) builds remain 100% pure Sidra.
+/// - **`Send`-safe middleware (`HmrLayer`)**: wraps any existing `Router s`, serving:
+///   - `GET <hmrPath>` (`/__hmr` by default): real-time WHATWG SSE stream emitting
+///     `connected`, `building`, `reload`, `full-reload`, and `error` events.
+///   - `GET <hmrPath>/status`: JSON snapshot of current build version/status/error.
+///   - `POST <hmrPath>/rebuild`: manual rebuild trigger returning JSON status.
+///   - Live disk static assets from `staticDir` with `Cache-Control: no-store` and
+///     automatic `<meta name="carafe-hmr" content="...">` injection into served HTML
+///     (while passing non-matching `/api/*` and `/ws` routes through to `next`).
+/// - **Dedicated OS-thread watcher**: runs on a `std.conc.Actor` thread (never blocking
+///   `std.conc`'s compute task pool), coalescing rapid saves and capturing compiler output
+///   via `sys.proc.runTimeout` so Sidra compile errors render straight into the browser overlay.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{Value, VInt, VStr, VArr, VObj}
+use std.conc.{
+    AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd,
+    MVar, mvarNew, mvarTake, mvarPut,
+    Chan, chanNew, chanSend, chanTryRecv, chanClose, chanIsClosed,
+    Actor, actorSpawn, actorSend, actorStop,
+}
+use std.list.{listRev}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strContains, strEndsWith, strStartsWith}
+use sys.fs.{fileExists, isDir, readDir, fileMtimeMs, fileSize}
+use sys.proc.{Command, command, cmdCwd, cmdOwnGroup, runTimeout, Exited, Signaled}
+use sys.time.{monotonicMs, sleepMs}
+use json.{stringify as jsonStringify}
+use web.core.{
+    Method, Get, Head, Post,
+    Request, RequestParts, Response, BodyEmpty, BodyText, BodyBytes,
+    Layer, Route, get, buildRouter, routerLayer,
+    headersEmpty, headersGet, headersSet, headersRemove,
+    responseEmpty, responseText, responseSetHeader,
+    sseStream, sseEvent, immBytesToString, stringToImmBytes,
+}
+use web.proto.{asciiLower}
+use web.server.{ServerConfig, RunningServer, serveStaticFile, startServer, stopServer}
+
+// ============================================================================
+// 1. Public HMR Events, Configuration & Build Result Types
+// ============================================================================
+
+/// Events broadcast by `HmrHub` over the `/__hmr` Server-Sent Events stream.
+pub data HmrEvent : Eq {
+    HmrConnected { version: Int, status: String, error: String },
+    HmrBuilding { version: Int, changed: List String },
+    HmrReload { version: Int, durationMs: Int, changed: List String },
+    HmrFullReload { version: Int, durationMs: Int, changed: List String },
+    HmrError { version: Int, durationMs: Int, message: String },
+}
+
+/// Outcome of executing one HMR rebuild cycle.
+pub data HmrBuildResult : Eq {
+    HmrBuildOk { version: Int, durationMs: Int, fullReload: Bool },
+    HmrBuildErr { version: Int, durationMs: Int, message: String },
+}
+
+/// Configuration for `HmrHub`, `HmrLayer`, and `startHmrDevServer`.
+pub data HmrConfig {
+    HmrConfig {
+        watchDirs: List String,
+        staticDir: String,
+        buildCmd: List String,
+        buildCwd: Option String,
+        hmrPath: String,
+        pollIntervalMs: Int,
+        extensions: List String,
+        fullReloadExtensions: List String,
+        injectClientMeta: Bool,
+        buildTimeoutMs: Int,
+        keepaliveMs: Int,
+    }
+}
+
+/// Construct a sensible default `HmrConfig` watching `watchDir`, serving `staticDir` live from disk,
+/// and executing `buildCmd` (e.g. `["sidra", "build", "--target", "wasm-gc", "-o", "build/web/app.wasm"]`)
+/// on every source change. Pass an empty `buildCmd` (`[]`) for static-only live reloading.
+pub def hmrConfig(watchDir: String, staticDir: String, buildCmd: List String): HmrConfig = HmrConfig {
+    watchDirs: if (strLen(watchDir) > 0) [watchDir] else [],
+    staticDir: staticDir,
+    buildCmd: buildCmd,
+    buildCwd: None,
+    hmrPath: "/__hmr",
+    pollIntervalMs: 150,
+    extensions: [".sdr", ".toml", ".js", ".mjs", ".html", ".css"],
+    fullReloadExtensions: [".html", ".js", ".css"],
+    injectClientMeta: true,
+    buildTimeoutMs: 60000,
+    keepaliveMs: 15000,
+}
+
+// ============================================================================
+// 2. Pure Event Serialization & HTML Meta Injection Helpers
+// ============================================================================
+
+def strListToJsonArr(xs: List String): Value = {
+    let cur = cell xs;
+    let outRev: Cell (List Value) = cell Nil;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(s, rest) -> {
+                cur <- rest;
+                outRev <- Cons(VStr(s), @outRev)
+            },
+        }
+    };
+    VArr(listRev(@outRev))
+}
+
+/// Format an `HmrEvent` as a WHATWG Server-Sent Events frame (`event: ...\ndata: {...}\n\n`).
+pub def hmrFormatSseEvent(ev: HmrEvent): String = match ev {
+    HmrConnected { version, status, error } -> {
+        let payload = jsonStringify(VObj([
+            ("version", VInt(version)),
+            ("status", VStr(status)),
+            ("error", VStr(error)),
+        ]));
+        sseEvent("connected", payload)
+    },
+    HmrBuilding { version, changed } -> {
+        let payload = jsonStringify(VObj([
+            ("version", VInt(version)),
+            ("changed", strListToJsonArr(changed)),
+        ]));
+        sseEvent("building", payload)
+    },
+    HmrReload { version, durationMs, changed } -> {
+        let payload = jsonStringify(VObj([
+            ("version", VInt(version)),
+            ("durationMs", VInt(durationMs)),
+            ("changed", strListToJsonArr(changed)),
+        ]));
+        sseEvent("reload", payload)
+    },
+    HmrFullReload { version, durationMs, changed } -> {
+        let payload = jsonStringify(VObj([
+            ("version", VInt(version)),
+            ("durationMs", VInt(durationMs)),
+            ("changed", strListToJsonArr(changed)),
+        ]));
+        sseEvent("full-reload", payload)
+    },
+    HmrError { version, durationMs, message } -> {
+        let payload = jsonStringify(VObj([
+            ("version", VInt(version)),
+            ("durationMs", VInt(durationMs)),
+            ("message", VStr(message)),
+        ]));
+        sseEvent("error", payload)
+    },
+}
+
+def findSubstrAsciiCi(hay: String, needleLower: String): Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needleLower);
+    if (nn == 0 || nn > hn) {
+        -1
+    } else {
+        let limit = hn - nn;
+        let i = cell 0;
+        let found = cell (-1);
+        while (@i <= limit && @found < 0) {
+            let base = @i;
+            let j = cell 0;
+            let matched = cell true;
+            while (@j < nn && @matched) {
+                let hb = strByteAt(hay, base + @j) & 255;
+                let lb = if (hb >= 65 && hb <= 90) hb + 32 else hb;
+                let nb = strByteAt(needleLower, @j) & 255;
+                if (lb != nb) { matched <- false } else ();
+                j <- @j + 1
+            };
+            if (@matched) { found <- base } else ();
+            i <- base + 1
+        };
+        @found
+    }
+}
+
+/// Idempotently inject `<meta name="carafe-hmr" content="<hmrPath>">` into an HTML document
+/// right before `</head>` (or at the start of the document if no `</head>` tag is present).
+pub def hmrInjectMetaHtml(html: String, hmrPath: String): String =
+    if (strLen(hmrPath) == 0 || findSubstrAsciiCi(html, "name=\"carafe-hmr\"") >= 0 || findSubstrAsciiCi(html, "name='carafe-hmr'") >= 0) {
+        html
+    } else {
+        let tag = "  <meta name=\"carafe-hmr\" content=\"" + hmrPath + "\" />\n";
+        let headEnd = findSubstrAsciiCi(html, "</head>");
+        if (headEnd >= 0) {
+            strSlice(html, 0, headEnd) + tag + strSlice(html, headEnd, strLen(html))
+        } else {
+            tag + html
+        }
+    }
+
+// ============================================================================
+// 3. `Send`-Safe HMR Hub & Multi-Client SSE Broadcaster
+// ============================================================================
+
+data HmrSub {
+    HmrSub {
+        id: Int,
+        ch: Chan HmrEvent,
+    }
+}
+
+data HmrHubState {
+    HmrHubState {
+        status: String,
+        lastError: String,
+        lastDurationMs: Int,
+        nextSubId: Int,
+        subs: List HmrSub,
+    }
+}
+
+/// Thread-safe (`Send`) HMR state hub, build coordinator, and SSE event broadcaster.
+pub opaque data HmrHub {
+    HmrHub {
+        cfg: HmrConfig,
+        version: AtomicInt,
+        stopped: AtomicInt,
+        state: MVar HmrHubState,
+        watcher: MVar(Option(Actor Int)),
+    }
+}
+
+/// Create a new `HmrHub` configured by `cfg` (does not start the background watcher until `hmrStart`).
+pub def hmrHubNew(cfg: HmrConfig): HmrHub = HmrHub {
+    cfg: cfg,
+    version: atomicNew(0),
+    stopped: atomicNew(0),
+    state: mvarNew(HmrHubState {
+        status: "idle",
+        lastError: "",
+        lastDurationMs: 0,
+        nextSubId: 1,
+        subs: Nil,
+    }),
+    watcher: mvarNew(None),
+}
+
+/// Return the configuration of `hub`.
+pub def hmrHubConfig(hub: HmrHub): HmrConfig = match hub {
+    HmrHub { cfg, version: _, stopped: _, state: _, watcher: _ } -> cfg,
+}
+
+/// Return the current monotonic build version of `hub`.
+pub def hmrHubVersion(hub: HmrHub): Int = match hub {
+    HmrHub { cfg: _, version, stopped: _, state: _, watcher: _ } -> atomicLoad(version),
+}
+
+/// Return the number of currently connected SSE subscribers on `hub`.
+pub def hmrSubscriberCount(hub: HmrHub): Int = match hub {
+    HmrHub { cfg: _, version: _, stopped: _, state, watcher: _ } -> {
+        let st = mvarTake(state);
+        let cnt = cell 0;
+        let cur = cell st.subs;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(_, rest) -> {
+                    cnt <- @cnt + 1;
+                    cur <- rest
+                },
+            }
+        };
+        mvarPut(state, st);
+        @cnt
+    },
+}
+
+/// Format the current build state of `hub` as JSON (`{"version":...,"status":...,"error":...,"durationMs":...}`).
+pub def hmrStatusJson(hub: HmrHub): String = match hub {
+    HmrHub { cfg: _, version, stopped: _, state, watcher: _ } -> {
+        let st = mvarTake(state);
+        let ver = atomicLoad(version);
+        let sStatus = st.status;
+        let sErr = st.lastError;
+        let sDur = st.lastDurationMs;
+        mvarPut(state, st);
+        jsonStringify(VObj([
+            ("version", VInt(ver)),
+            ("status", VStr(sStatus)),
+            ("error", VStr(sErr)),
+            ("durationMs", VInt(sDur)),
+        ]))
+    },
+}
+
+def removeSubById(subs: List HmrSub, targetId: Int): List HmrSub = {
+    let cur = cell subs;
+    let keepRev: Cell (List HmrSub) = cell Nil;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(sub, rest) -> {
+                cur <- rest;
+                if (sub.id != targetId) {
+                    keepRev <- Cons(sub, @keepRev)
+                } else ()
+            },
+        }
+    };
+    listRev(@keepRev)
+}
+
+/// Broadcast `ev` to all active SSE subscribers on `hub` and update hub status.
+pub def hmrPublish(hub: HmrHub, ev: HmrEvent): Void = match hub {
+    HmrHub { cfg: _, version: _, stopped: _, state, watcher: _ } -> {
+        let st = mvarTake(state);
+        let (nextStatus, nextErr, nextDur) = match ev {
+            HmrConnected { version: _, status, error } -> (status, error, st.lastDurationMs),
+            HmrBuilding { version: _, changed: _ } -> ("building", st.lastError, st.lastDurationMs),
+            HmrReload { version: _, durationMs, changed: _ } -> ("ready", "", durationMs),
+            HmrFullReload { version: _, durationMs, changed: _ } -> ("ready", "", durationMs),
+            HmrError { version: _, durationMs, message } -> ("error", message, durationMs),
+        };
+        let cur = cell st.subs;
+        let aliveRev: Cell (List HmrSub) = cell Nil;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(sub, rest) -> {
+                    cur <- rest;
+                    if (!chanIsClosed(sub.ch) && chanSend(sub.ch, ev)) {
+                        aliveRev <- Cons(sub, @aliveRev)
+                    } else {
+                        chanClose(sub.ch)
+                    }
+                },
+            }
+        };
+        mvarPut(state, HmrHubState {
+            status: nextStatus,
+            lastError: nextErr,
+            lastDurationMs: nextDur,
+            nextSubId: st.nextSubId,
+            subs: listRev(@aliveRev),
+        })
+    },
+}
+
+def hmrRegisterSub(hub: HmrHub): (Int, Chan HmrEvent, HmrEvent) = match hub {
+    HmrHub { cfg: _, version, stopped: _, state, watcher: _ } -> {
+        let ch: Chan HmrEvent = chanNew(64);
+        let st = mvarTake(state);
+        let id = st.nextSubId;
+        let initEv = HmrConnected {
+            version: atomicLoad(version),
+            status: st.status,
+            error: st.lastError,
+        };
+        let sub = HmrSub { id: id, ch: ch };
+        mvarPut(state, HmrHubState {
+            status: st.status,
+            lastError: st.lastError,
+            lastDurationMs: st.lastDurationMs,
+            nextSubId: id + 1,
+            subs: Cons(sub, st.subs),
+        });
+        (id, ch, initEv)
+    },
+}
+
+def hmrUnregisterSub(hub: HmrHub, subId: Int, ch: Chan HmrEvent): Void = match hub {
+    HmrHub { cfg: _, version: _, stopped: _, state, watcher: _ } -> {
+        chanClose(ch);
+        let st = mvarTake(state);
+        let kept = removeSubById(st.subs, subId);
+        mvarPut(state, HmrHubState {
+            status: st.status,
+            lastError: st.lastError,
+            lastDurationMs: st.lastDurationMs,
+            nextSubId: st.nextSubId,
+            subs: kept,
+        })
+    },
+}
+
+// ============================================================================
+// 4. Recursive Filesystem Watcher & Build Runner
+// ============================================================================
+
+data FileStamp : Eq {
+    FileStamp {
+        path: String,
+        mtimeMs: Int,
+        size: Int,
+    }
+}
+
+def strListAnySuffix(s: String, suffixes: List String): Bool = {
+    let cur = cell suffixes;
+    let hit = cell false;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && !@hit) {
+        match @cur {
+            Nil -> (),
+            Cons(suf, rest) -> {
+                cur <- rest;
+                if (strEndsWith(s, suf)) { hit <- true } else ()
+            },
+        }
+    };
+    @hit
+}
+
+def shouldIgnoreDirName(name: String): Bool =
+    name == "."
+    || name == ".."
+    || name == ".git"
+    || name == "build"
+    || name == "target"
+    || name == "node_modules"
+    || name == ".sidra"
+
+def scanDirInto(dir: String, exts: List String, outRev: Cell (List FileStamp)): Void =
+    if (!isDir(dir)) {
+        if (fileExists(dir) && (match exts { Nil -> true, Cons(_, _) -> strListAnySuffix(dir, exts) })) {
+            let mt = match fileMtimeMs(dir) { Ok(v) -> v, Err(_) -> 0 };
+            let sz = match fileSize(dir) { Some(v) -> v, None -> 0 };
+            outRev <- Cons(FileStamp { path: dir, mtimeMs: mt, size: sz }, @outRev)
+        } else ()
+    } else match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let cur = cell entries;
+            while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons(name, rest) -> {
+                        cur <- rest;
+                        if (!shouldIgnoreDirName(name)) {
+                            let full = if (strEndsWith(dir, "/")) dir + name else dir + "/" + name;
+                            if (isDir(full)) {
+                                scanDirInto(full, exts, outRev)
+                            } else if (match exts { Nil -> true, Cons(_, _) -> strListAnySuffix(name, exts) }) {
+                                let mt = match fileMtimeMs(full) { Ok(v) -> v, Err(_) -> 0 };
+                                let sz = match fileSize(full) { Some(v) -> v, None -> 0 };
+                                outRev <- Cons(FileStamp { path: full, mtimeMs: mt, size: sz }, @outRev)
+                            } else ()
+                        } else ()
+                    },
+                }
+            }
+        },
+    }
+
+def scanWatchSnapshot(dirs: List String, exts: List String): List FileStamp = {
+    let outRev: Cell (List FileStamp) = cell Nil;
+    let cur = cell dirs;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(d, rest) -> {
+                cur <- rest;
+                if (strLen(d) > 0) {
+                    scanDirInto(d, exts, outRev)
+                } else ()
+            },
+        }
+    };
+    listRev(@outRev)
+}
+
+def findStamp(stamps: List FileStamp, targetPath: String): Option FileStamp = {
+    let cur = cell stamps;
+    let found: Cell (Option FileStamp) = cell None;
+    while (match @cur { Nil -> false, Cons(_, _) -> true } && match @found { None -> true, Some(_) -> false }) {
+        match @cur {
+            Nil -> (),
+            Cons(st, rest) -> {
+                cur <- rest;
+                if (st.path == targetPath) { found <- Some(st) } else ()
+            },
+        }
+    };
+    @found
+}
+
+def diffSnapshots(prev: List FileStamp, next: List FileStamp): List String = {
+    let changedRev: Cell (List String) = cell Nil;
+    let curN = cell next;
+    while (match @curN { Nil -> false, Cons(_, _) -> true }) {
+        match @curN {
+            Nil -> (),
+            Cons(ns, rest) -> {
+                curN <- rest;
+                match findStamp(prev, ns.path) {
+                    None -> changedRev <- Cons(ns.path, @changedRev),
+                    Some(ps) ->
+                        if (ps.mtimeMs != ns.mtimeMs || ps.size != ns.size) {
+                            changedRev <- Cons(ns.path, @changedRev)
+                        } else (),
+                }
+            },
+        }
+    };
+    let curP = cell prev;
+    while (match @curP { Nil -> false, Cons(_, _) -> true }) {
+        match @curP {
+            Nil -> (),
+            Cons(ps, rest) -> {
+                curP <- rest;
+                match findStamp(next, ps.path) {
+                    None -> changedRev <- Cons(ps.path, @changedRev),
+                    Some(_) -> (),
+                }
+            },
+        }
+    };
+    listRev(@changedRev)
+}
+
+def shouldFullReloadFor(changed: List String, fullReloadExts: List String): Bool = match changed {
+    Nil -> false,
+    Cons(_, _) -> {
+        let cur = cell changed;
+        let allFull = cell true;
+        while (match @cur { Nil -> false, Cons(_, _) -> true } && @allFull) {
+            match @cur {
+                Nil -> (),
+                Cons(p, rest) -> {
+                    cur <- rest;
+                    if (!strListAnySuffix(p, fullReloadExts)) {
+                        allFull <- false
+                    } else ()
+                },
+            }
+        };
+        @allFull
+    },
+}
+
+def combineBuildOutput(stdout: String, stderr: String): String =
+    if (strLen(stderr) > 0 && strLen(stdout) > 0) stderr + "\n" + stdout
+    else if (strLen(stderr) > 0) stderr
+    else stdout
+
+/// Execute one synchronous rebuild cycle on `hub` (`buildCmd`), broadcasting `building` before
+/// and `reload` / `full-reload` / `error` upon completion.
+pub def hmrTriggerBuild(hub: HmrHub, changed: List String, forceFullReload: Bool): HmrBuildResult = match hub {
+    HmrHub { cfg, version, stopped: _, state: _, watcher: _ } -> {
+        let nextVer = atomicAdd(version, 1) + 1;
+        let t0 = monotonicMs();
+        hmrPublish(hub, HmrBuilding { version: nextVer, changed: changed });
+        let wantFull = forceFullReload || shouldFullReloadFor(changed, cfg.fullReloadExtensions);
+        match cfg.buildCmd {
+            Nil -> {
+                let dur = monotonicMs() - t0;
+                if (wantFull) {
+                    hmrPublish(hub, HmrFullReload { version: nextVer, durationMs: dur, changed: changed })
+                } else {
+                    hmrPublish(hub, HmrReload { version: nextVer, durationMs: dur, changed: changed })
+                };
+                HmrBuildOk { version: nextVer, durationMs: dur, fullReload: wantFull }
+            },
+            Cons(prog, args) -> {
+                let c0 = cmdOwnGroup(command(prog, args), true);
+                let c1 = match cfg.buildCwd {
+                    Some(dir) -> cmdCwd(c0, dir),
+                    None -> c0,
+                };
+                let timeout = if (cfg.buildTimeoutMs > 0) cfg.buildTimeoutMs else 60000;
+                match runTimeout(c1, timeout) {
+                    Err(errMsg) -> {
+                        let dur = monotonicMs() - t0;
+                        hmrPublish(hub, HmrError { version: nextVer, durationMs: dur, message: errMsg });
+                        HmrBuildErr { version: nextVer, durationMs: dur, message: errMsg }
+                    },
+                    Ok(None) -> {
+                        let dur = monotonicMs() - t0;
+                        let msg = "HMR build timed out after " + intToStr(timeout) + "ms";
+                        hmrPublish(hub, HmrError { version: nextVer, durationMs: dur, message: msg });
+                        HmrBuildErr { version: nextVer, durationMs: dur, message: msg }
+                    },
+                    Ok(Some(out)) -> {
+                        let dur = monotonicMs() - t0;
+                        match out.status {
+                            Exited(0) -> {
+                                if (wantFull) {
+                                    hmrPublish(hub, HmrFullReload { version: nextVer, durationMs: dur, changed: changed })
+                                } else {
+                                    hmrPublish(hub, HmrReload { version: nextVer, durationMs: dur, changed: changed })
+                                };
+                                HmrBuildOk { version: nextVer, durationMs: dur, fullReload: wantFull }
+                            },
+                            Exited(code) -> {
+                                let raw = combineBuildOutput(out.stdout, out.stderr);
+                                let msg = if (strLen(raw) > 0) raw else "Build command exited with code " + intToStr(code);
+                                hmrPublish(hub, HmrError { version: nextVer, durationMs: dur, message: msg });
+                                HmrBuildErr { version: nextVer, durationMs: dur, message: msg }
+                            },
+                            Signaled(sig) -> {
+                                let msg = "Build command terminated by signal " + intToStr(sig);
+                                hmrPublish(hub, HmrError { version: nextVer, durationMs: dur, message: msg });
+                                HmrBuildErr { version: nextVer, durationMs: dur, message: msg }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    },
+}
+
+/// Start the background filesystem watcher actor for `hub` (idempotent; runs on a dedicated OS thread).
+pub def hmrStart(hub: HmrHub): Void = match hub {
+    HmrHub { cfg, version: _, stopped, state: _, watcher } -> {
+        let curOpt = mvarTake(watcher);
+        match curOpt {
+            Some(_) -> mvarPut(watcher, curOpt),
+            None -> {
+                atomicStore(stopped, 0);
+                let act: Actor Int = actorSpawn(() -> 0);
+                mvarPut(watcher, Some(act));
+                let pollMs = if (cfg.pollIntervalMs >= 30) cfg.pollIntervalMs else 150;
+                actorSend(act, _ -> {
+                    let prevSnap = cell scanWatchSnapshot(cfg.watchDirs, cfg.extensions);
+                    while (atomicLoad(stopped) == 0) {
+                        sleepMs(pollMs);
+                        if (atomicLoad(stopped) == 0) {
+                            let nextSnap = scanWatchSnapshot(cfg.watchDirs, cfg.extensions);
+                            let diff = diffSnapshots(@prevSnap, nextSnap);
+                            match diff {
+                                Nil -> (),
+                                Cons(_, _) -> {
+                                    // Brief debounce to coalesce multi-file saves / atomic editor renames
+                                    sleepMs(60);
+                                    let settledSnap = scanWatchSnapshot(cfg.watchDirs, cfg.extensions);
+                                    let settledDiff = diffSnapshots(@prevSnap, settledSnap);
+                                    prevSnap <- settledSnap;
+                                    let files = match settledDiff { Nil -> diff, Cons(_, _) -> settledDiff };
+                                    if (atomicLoad(stopped) == 0) {
+                                        let _ = hmrTriggerBuild(hub, files, false);
+                                        ()
+                                    } else ()
+                                },
+                            }
+                        } else ()
+                    }
+                })
+            },
+        }
+    },
+}
+
+/// Stop the watcher actor and cleanly close all live `/__hmr` SSE client channels.
+pub def hmrStop(hub: HmrHub): Void = match hub {
+    HmrHub { cfg: _, version: _, stopped, state, watcher } -> {
+        atomicStore(stopped, 1);
+        let st = mvarTake(state);
+        let cur = cell st.subs;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(sub, rest) -> {
+                    cur <- rest;
+                    chanClose(sub.ch)
+                },
+            }
+        };
+        mvarPut(state, HmrHubState {
+            status: st.status,
+            lastError: st.lastError,
+            lastDurationMs: st.lastDurationMs,
+            nextSubId: st.nextSubId,
+            subs: Nil,
+        });
+        let actOpt = mvarTake(watcher);
+        mvarPut(watcher, None);
+        match actOpt {
+            Some(act) -> actorStop(act),
+            None -> (),
+        }
+    },
+}
+
+// ============================================================================
+// 5. SSE Stream Handler, Live Dev Static Serving & `Send`-Safe `HmrLayer`
+// ============================================================================
+
+/// Handle `GET <hmrPath>` with a live chunked Server-Sent Events stream backed by `hub`.
+pub def hmrSseHandler(hub: HmrHub): Response = match hub {
+    HmrHub { cfg, version: _, stopped, state: _, watcher: _ } -> {
+        let (subId, ch, initEv) = hmrRegisterSub(hub);
+        let sentInit = cell false;
+        let closed = cell false;
+        let keepalive = if (cfg.keepaliveMs >= 1000) cfg.keepaliveMs else 15000;
+        let resp0 = sseStream(() ->
+            if (@closed) {
+                None
+            } else if (!@sentInit) {
+                sentInit <- true;
+                Some(hmrFormatSseEvent(initEv))
+            } else {
+                let waited = cell 0;
+                let out: Cell (Option String) = cell None;
+                let done = cell false;
+                while (!@done) {
+                    match chanTryRecv(ch) {
+                        Some(ev) -> {
+                            out <- Some(hmrFormatSseEvent(ev));
+                            done <- true
+                        },
+                        None ->
+                            if (atomicLoad(stopped) != 0 || chanIsClosed(ch)) {
+                                closed <- true;
+                                hmrUnregisterSub(hub, subId, ch);
+                                out <- None;
+                                done <- true
+                            } else if (@waited >= keepalive) {
+                                out <- Some(": ping\n\n");
+                                done <- true
+                            } else {
+                                sleepMs(50);
+                                waited <- @waited + 50
+                            },
+                    }
+                };
+                @out
+            }
+        );
+        responseSetHeader(resp0, "x-accel-buffering", "no")
+    },
+}
+
+def stripLeadingSlash(p: String): String =
+    if (strStartsWith(p, "/")) strSlice(p, 1, strLen(p)) else p
+
+def serveDevStaticIfPresent(cfg: HmrConfig, parts: RequestParts): Option Response =
+    if (strLen(cfg.staticDir) == 0 || (parts.method != Get && parts.method != Head)) {
+        None
+    } else {
+        // Strip conditional cache headers so dev mode always serves fresh disk artifacts
+        let freshHdrs = headersRemove(headersRemove(parts.headers, "if-none-match"), "if-range");
+        let freshParts = RequestParts {
+            method: parts.method,
+            path: parts.path,
+            rawQuery: parts.rawQuery,
+            headers: freshHdrs,
+            pathParams: parts.pathParams,
+            extensions: parts.extensions,
+            httpVersionMinor: parts.httpVersionMinor,
+        };
+        let rel = stripLeadingSlash(parts.path);
+        let resp = serveStaticFile(cfg.staticDir, "index.html", rel, freshParts);
+        if (resp.status == 404) {
+            None
+        } else {
+            let h1 = headersSet(
+                headersRemove(resp.headers, "etag"),
+                "cache-control",
+                "no-store, no-cache, must-revalidate",
+            );
+            let isHtml = match headersGet(h1, "content-type") {
+                Some(ct) -> strStartsWith(asciiLower(ct), "text/html"),
+                None -> false,
+            };
+            if (cfg.injectClientMeta && resp.status == 200 && isHtml) {
+                match resp.body {
+                    BodyBytes(bs) -> {
+                        let patched = hmrInjectMetaHtml(immBytesToString(bs), cfg.hmrPath);
+                        let pBytes = stringToImmBytes(patched);
+                        let h2 = headersSet(h1, "content-length", intToStr(immArrayLen(pBytes)));
+                        Some(Response { status: resp.status, headers: h2, body: BodyBytes(pBytes) })
+                    },
+                    BodyText(txt) -> {
+                        let patched = hmrInjectMetaHtml(txt, cfg.hmrPath);
+                        let h2 = headersSet(h1, "content-length", intToStr(strLen(patched)));
+                        Some(Response { status: resp.status, headers: h2, body: BodyText(patched) })
+                    },
+                    _ -> Some(Response { status: resp.status, headers: h1, body: resp.body }),
+                }
+            } else {
+                Some(Response { status: resp.status, headers: h1, body: resp.body })
+            }
+        }
+    }
+
+/// `Send`-safe development HMR middleware layer.
+///
+/// Mount on any existing `web.sdr` router via `routerLayer(apiRouter, hmrLayer(hub))` to:
+/// - Expose `GET <hmrPath>` (SSE), `GET <hmrPath>/status`, and `POST <hmrPath>/rebuild`
+/// - Serve live-reloaded static assets from `staticDir` with `<meta name="carafe-hmr">` injection
+/// - Pass all unmatched API/WebSocket routes directly to the wrapped router!
+pub data HmrLayer {
+    HmrLayer {
+        hub: HmrHub,
+    }
+}
+
+/// Construct an `HmrLayer` backed by `hub`.
+pub def hmrLayer(hub: HmrHub): HmrLayer = HmrLayer { hub: hub }
+
+instance Layer HmrLayer s {
+    def applyLayer(layer: HmrLayer, next) = (req: Request, st) -> {
+        let hub = layer.hub;
+        let cfg = hmrHubConfig(hub);
+        let p = req.parts.path;
+        let m = req.parts.method;
+        if (m == Get && p == cfg.hmrPath) {
+            hmrSseHandler(hub)
+        } else if (m == Get && p == cfg.hmrPath + "/status") {
+            let r = responseText(200, hmrStatusJson(hub));
+            responseSetHeader(
+                responseSetHeader(r, "content-type", "application/json; charset=utf-8"),
+                "cache-control",
+                "no-store",
+            )
+        } else if (m == Post && p == cfg.hmrPath + "/rebuild") {
+            let _ = hmrTriggerBuild(hub, [], false);
+            let r = responseText(200, hmrStatusJson(hub));
+            responseSetHeader(
+                responseSetHeader(r, "content-type", "application/json; charset=utf-8"),
+                "cache-control",
+                "no-store",
+            )
+        } else match serveDevStaticIfPresent(cfg, req.parts) {
+            Some(staticResp) -> staticResp,
+            None -> next(req, st),
+        }
+    }
+}
+
+/// Convenience one-liner starting a standalone pure-Sidra HMR dev server + file watcher.
+pub def startHmrDevServer(
+    serverCfg: ServerConfig,
+    hmrCfg: HmrConfig,
+): Result (RunningServer, HmrHub) String = {
+    let hub = hmrHubNew(hmrCfg);
+    let fallbackRoutes: List (Route Void) = [
+        get("/__hmr/health", () -> responseText(200, "ok")),
+    ];
+    let baseRouter = buildRouter((), fallbackRoutes)?;
+    let svc = routerLayer(hmrLayer(hub), baseRouter);
+    match startServer(serverCfg, svc) {
+        Err(e) -> Err(e),
+        Ok(srv) -> {
+            hmrStart(hub);
+            Ok((srv, hub))
+        },
+    }
+}
+
+/// Cleanly stop an HMR dev server and its watcher/SSE clients without hanging.
+pub def stopHmrDevServer(srv: RunningServer, hub: HmrHub): Void = {
+    hmrStop(hub);
+    stopServer(srv)
+}

@@ -1,0 +1,251 @@
+/// End-to-end loopback integration & unit tests for `web.hmr` (pure-Sidra HMR dev server & layer).
+///
+/// Covers:
+/// - `hmrInjectMetaHtml` (standard `<head>`, uppercase `</HEAD>`, no head tag, idempotency)
+/// - `hmrFormatSseEvent` (all 5 event kinds: connected, building, reload, full-reload, error)
+/// - `HmrLayer` wrapping a real API `Router`:
+///   - `GET /` serves live disk `index.html` with `Cache-Control: no-store` + injected `<meta name="carafe-hmr">`
+///   - `GET /api/ping` passes through untouched to the wrapped router
+///   - `GET /__hmr/status` returns JSON state
+///   - Live SSE `GET /__hmr` receives `connected`, then file watcher detects `.sdr` change ->
+///     runs build command -> broadcasts `building` + `reload`
+///   - Modifying `.html` broadcasts `full-reload`
+///   - Failing build command broadcasts `error` with compiler output AND persists error for new clients
+///   - `stopHmrDevServer` cleanly closes active SSE connections without hanging
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.conc.{spawn, await}
+use std.str.{intToStr, strContains}
+use sys.fs.{mkdirAll, writeFile, removeDirAll}
+use sys.net.{TcpStream, tcpConnect, tcpWrite, tcpRead, tcpSetReadTimeout, tcpClose}
+use sys.time.{nowMs, sleepMs}
+use web.core.{
+    RequestParts, Response,
+    get, buildRouter, routerLayer, responseText,
+}
+use web.server.{serverConfig, startServer, runningServerPort, stopServer}
+use web.hmr.{
+    HmrConfig, HmrEvent, HmrConnected, HmrBuilding, HmrReload, HmrFullReload, HmrError,
+    HmrBuildOk, HmrBuildErr,
+    hmrConfig, hmrHubNew, hmrStart, hmrStop, hmrLayer, hmrTriggerBuild,
+    hmrInjectMetaHtml, hmrFormatSseEvent, hmrStatusJson,
+    startHmrDevServer, stopHmrDevServer,
+}
+
+def assertEq(label: String, got: String, want: String): Void =
+    if (got != want) panic("FAIL [" + label + "]: got '" + got + "', want '" + want + "'") else ()
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (!cond) panic("FAIL [" + label + "]: expected true") else ()
+
+def httpRoundtrip(port: Int, rawReq: String): String = match tcpConnect("127.0.0.1", port) {
+    Err(e) -> panic("tcpConnect failed: " + e),
+    Ok(s) -> {
+        let _ = tcpSetReadTimeout(s, 4000);
+        match tcpWrite(s, rawReq) {
+            Err(e) -> {
+                let _ = tcpClose(s);
+                panic("tcpWrite failed: " + e)
+            },
+            Ok(_) -> {
+                let out = bytesNew();
+                let done = cell false;
+                while (!@done) {
+                    match tcpRead(s, 4096) {
+                        Err(_) -> done <- true,
+                        Ok(chunk) -> {
+                            let n = strLen(chunk);
+                            if (n <= 0) {
+                                done <- true
+                            } else {
+                                let i = cell 0;
+                                while (@i < n) {
+                                    bytesPushByte(out, strByteAt(chunk, @i) & 255);
+                                    i <- @i + 1
+                                }
+                            }
+                        },
+                    }
+                };
+                let _ = tcpClose(s);
+                bytesToString(out)
+            },
+        }
+    },
+}
+
+def readStreamUntil(s: TcpStream, needle: String, maxLoops: Int): String = {
+    let out = bytesNew();
+    let loops = cell 0;
+    let found = cell false;
+    while (@loops < maxLoops && !@found) {
+        match tcpRead(s, 4096) {
+            Err(_) -> loops <- maxLoops,
+            Ok(chunk) -> {
+                let n = strLen(chunk);
+                if (n <= 0) {
+                    loops <- maxLoops
+                } else {
+                    let i = cell 0;
+                    while (@i < n) {
+                        bytesPushByte(out, strByteAt(chunk, @i) & 255);
+                        i <- @i + 1
+                    };
+                    if (strContains(bytesToString(out), needle)) {
+                        found <- true
+                    } else ()
+                }
+            },
+        };
+        loops <- @loops + 1
+    };
+    bytesToString(out)
+}
+
+def testPureHelpers(): Void = {
+    let html1 = "<!doctype html><html><head><title>App</title></head><body></body></html>";
+    let patched1 = hmrInjectMetaHtml(html1, "/__hmr");
+    assertTrue("inject meta before </head>", strContains(patched1, "<meta name=\"carafe-hmr\" content=\"/__hmr\" />\n</head>"));
+    // Idempotent if already present
+    assertEq("inject idempotent", hmrInjectMetaHtml(patched1, "/__hmr"), patched1);
+
+    let htmlUpper = "<HTML><HEAD></HEAD><BODY></BODY></HTML>";
+    assertTrue("inject meta uppercase </HEAD>", strContains(hmrInjectMetaHtml(htmlUpper, "/dev/hmr"), "content=\"/dev/hmr\""));
+
+    let htmlNoHead = "<div>hi</div>";
+    assertTrue("inject meta without head", strContains(hmrInjectMetaHtml(htmlNoHead, "/__hmr"), "<meta name=\"carafe-hmr\""));
+
+    let f1 = hmrFormatSseEvent(HmrConnected { version: 0, status: "idle", error: "" });
+    assertTrue("sse connected", strContains(f1, "event: connected\n") && strContains(f1, "\"status\":\"idle\""));
+
+    let f2 = hmrFormatSseEvent(HmrBuilding { version: 1, changed: ["src/main.sdr"] });
+    assertTrue("sse building", strContains(f2, "event: building\n") && strContains(f2, "src/main.sdr"));
+
+    let f3 = hmrFormatSseEvent(HmrReload { version: 1, durationMs: 42, changed: ["src/main.sdr"] });
+    assertTrue("sse reload", strContains(f3, "event: reload\n") && strContains(f3, "\"durationMs\":42"));
+
+    let f4 = hmrFormatSseEvent(HmrFullReload { version: 2, durationMs: 10, changed: ["index.html"] });
+    assertTrue("sse full-reload", strContains(f4, "event: full-reload\n"));
+
+    let f5 = hmrFormatSseEvent(HmrError { version: 3, durationMs: 99, message: "type error" });
+    assertTrue("sse error", strContains(f5, "event: error\n") && strContains(f5, "type error"))
+}
+
+def testHmrLayerWatcherAndSse(): Void = {
+    let tag = intToStr(nowMs() & 2147483647);
+    let tmpRoot = "/tmp/web_hmr_test_" + tag;
+    let srcDir = tmpRoot + "/src";
+    let staticDir = tmpRoot + "/public";
+    let _ = mkdirAll(srcDir);
+    let _ = mkdirAll(staticDir);
+    let _ = writeFile(srcDir + "/app.sdr", "def v(): Int = 1\n");
+    let _ = writeFile(staticDir + "/index.html", "<!doctype html><html><head><title>HMR</title></head><body>ok</body></html>");
+    let _ = writeFile(staticDir + "/app.js", "export const ver = 1;\n");
+
+    let cfg0 = hmrConfig(srcDir, staticDir, ["/bin/sh", "-c", "echo built-ok"]);
+    let cfg = HmrConfig {
+        watchDirs: [srcDir, staticDir],
+        staticDir: staticDir,
+        buildCmd: cfg0.buildCmd,
+        buildCwd: Some(tmpRoot),
+        hmrPath: "/__hmr",
+        pollIntervalMs: 50,
+        extensions: cfg0.extensions,
+        fullReloadExtensions: cfg0.fullReloadExtensions,
+        injectClientMeta: true,
+        buildTimeoutMs: 10000,
+        keepaliveMs: 2000,
+    };
+    let hub = hmrHubNew(cfg);
+
+    let apiRoutes = [
+        get("/api/ping", (_parts: RequestParts) -> responseText(200, "pong")),
+    ];
+    let router = match buildRouter((), apiRoutes) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildRouter failed: " + e),
+    };
+    let svc = routerLayer(hmrLayer(hub), router);
+    let srv = match startServer(serverConfig("127.0.0.1", 0), svc) {
+        Ok(s) -> s,
+        Err(e) -> panic("startServer failed: " + e),
+    };
+    let port = runningServerPort(srv);
+    hmrStart(hub);
+
+    // 1. Live static index.html gets no-store + <meta name="carafe-hmr"> injection
+    let idxResp = httpRoundtrip(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assertTrue("index 200", strContains(idxResp, "HTTP/1.1 200 OK"));
+    assertTrue("index no-store", strContains(idxResp, "cache-control: no-store"));
+    assertTrue("index meta injected", strContains(idxResp, "<meta name=\"carafe-hmr\" content=\"/__hmr\" />"));
+
+    // 2. Non-static API route passes straight through HmrLayer to wrapped router
+    let apiResp = httpRoundtrip(port, "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assertTrue("api passthrough 200", strContains(apiResp, "HTTP/1.1 200 OK") && strContains(apiResp, "pong"));
+
+    // 3. Status endpoint returns JSON
+    let statusResp = httpRoundtrip(port, "GET /__hmr/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assertTrue("status json", strContains(statusResp, "\"status\":\"idle\""));
+
+    // 4. Live SSE connection receives `connected`, then real filesystem watch triggers `building` + `reload`
+    let sseTask = spawn(() -> match tcpConnect("127.0.0.1", port) {
+        Err(e) -> "ERR:" + e,
+        Ok(s) -> {
+            let _ = tcpSetReadTimeout(s, 5000);
+            let _ = tcpWrite(s, "GET /__hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n");
+            let buf = readStreamUntil(s, "event: full-reload", 40);
+            let _ = tcpClose(s);
+            buf
+        },
+    });
+
+    // Wait briefly for SSE subscriber to connect, then mutate .sdr -> reload, then .html -> full-reload
+    sleepMs(200);
+    let _ = writeFile(srcDir + "/app.sdr", "def v(): Int = 2 // changed\n");
+    sleepMs(450);
+    let _ = writeFile(staticDir + "/index.html", "<!doctype html><html><head><title>HMR v2</title></head><body>ok2</body></html>");
+
+    let sseLog = await(sseTask);
+    assertTrue("sse got connected", strContains(sseLog, "event: connected"));
+    assertTrue("sse got building", strContains(sseLog, "event: building"));
+    assertTrue("sse got reload on .sdr", strContains(sseLog, "event: reload"));
+    assertTrue("sse got full-reload on .html", strContains(sseLog, "event: full-reload"));
+
+    // 5. Verify failing build emits HmrError and persists error for newly connecting clients
+    let errCfg = hmrConfig(srcDir, staticDir, ["/bin/sh", "-c", "echo 'error[type]: boom' >&2; exit 1"]);
+    let (errSrv, errHub) = match startHmrDevServer(serverConfig("127.0.0.1", 0), errCfg) {
+        Ok(pair) -> pair,
+        Err(e) -> panic("startHmrDevServer failed: " + e),
+    };
+    let errPort = runningServerPort(errSrv);
+    match hmrTriggerBuild(errHub, ["src/bad.sdr"], false) {
+        HmrBuildErr { version: _, durationMs: _, message } ->
+            assertTrue("build error captured stderr", strContains(message, "error[type]: boom")),
+        HmrBuildOk { version: _, durationMs: _, fullReload: _ } ->
+            panic("expected build failure"),
+    };
+    assertTrue("status reflects error", strContains(hmrStatusJson(errHub), "\"status\":\"error\""));
+    let errClient = match tcpConnect("127.0.0.1", errPort) {
+        Err(e) -> panic("err tcpConnect failed: " + e),
+        Ok(s) -> {
+            let _ = tcpSetReadTimeout(s, 3000);
+            let _ = tcpWrite(s, "GET /__hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n");
+            let first = readStreamUntil(s, "error[type]: boom", 10);
+            let _ = tcpClose(s);
+            first
+        },
+    };
+    assertTrue("new client immediately sees existing build error", strContains(errClient, "error[type]: boom"));
+
+    stopHmrDevServer(errSrv, errHub);
+    hmrStop(hub);
+    stopServer(srv);
+    let _ = removeDirAll(tmpRoot);
+    ()
+}
+
+def main(): Void = {
+    testPureHelpers();
+    testHmrLayerWatcherAndSse();
+    printLn("PASS [test_hmr]")
+}

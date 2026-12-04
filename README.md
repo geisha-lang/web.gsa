@@ -14,6 +14,7 @@ A zero-macro, statically typed, formally verified Web backend framework for [Sid
 | `web.test` | `native` / `wasm-gc` / `js` | Zero-port, microsecond in-memory `TestClient` implementing `Service` |
 | `web.worker` | `native` / `wasm-gc` / `js` | Zero-C Cloudflare Workers adapter (`handleFetchBinary`, `workerStreamPull`/`workerStreamCancel`, lossless ordered header pairs, Base64 binary transport, `null` 204/205/304 bodies, explicit `WorkerError`, paired with [`js/worker.mjs`](js/worker.mjs) `createWebFetchHandler`) |
 | `web.server` | `native` | Native HTTP/1.1 server generic over `net.stream.ByteStream` with dedicated bounded `std.actor` I/O worker pool, raw-byte head validation, `Expect: 100-continue`, outermost `HEAD`/bodyless suppression & header validation, bounded `stopServerGraceful`, Keep-Alive, Chunked, SSE, atomic `withMmap` + POSIX `realpath` static files (`ETag`/`If-Range`/`If-None-Match`/`Range`), and RFC 6455 fragmented server-role WebSocket (`wsUpgrade` + `net.ws.wsAcceptKey`) |
+| `web.hmr` | `native` | Pure-Sidra zero-Node/Vite Hot Module Replacement dev server & `Send`-safe `HmrLayer`: dedicated OS-thread recursive file watcher, automatic incremental rebuild runner (`sys.proc.runTimeout`), multi-client SSE `/__hmr` event broadcaster (`connected`/`building`/`reload`/`full-reload`/`error`), cache-disabled live disk static serving, and automatic `<meta name="carafe-hmr">` HTML injection for Carafe Web WasmGC apps |
 
 ## Quick Start
 
